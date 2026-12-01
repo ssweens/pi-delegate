@@ -919,7 +919,8 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 			const ids = new Set(owner ? treeViews(owner).map((v) => v.id) : []);
 			const rows = [...treeOwners().flatMap((target) => target.processes?.owned(target.key) ?? []),
 				...[...departed].flatMap(([id, gone]) => ids.has(id) ? gone.process ?? [] : [])];
-			return [...new Map(rows.map((v) => [v.id, v])).values()];
+			// Newest started first, as chonk's Activity box lists its sessions.
+			return [...new Map(rows.map((v) => [v.id, v])).values()].sort((a, b) => b.startedAt - a.startedAt);
 		},
 		activity: (id) => {
 			const r = runs.get(id);
