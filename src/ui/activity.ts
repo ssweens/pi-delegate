@@ -9,7 +9,7 @@ import { agentListHint, chordLabel, hint, joinHints } from "./hints.ts";
 import { cut } from "./text.ts";
 import { SPIN_MS, spinning } from "./trail-view.ts";
 import type { SettingsRow } from "./settings-panel.ts";
-import { type Job, type Request, type Snapshot, scheduleLabel } from "../spur/scheduler.ts";
+import { type Job, type Request, type Snapshot, scheduleLabel, runLimit, exhausted, HARD_MAX_RUNS } from "../spur/scheduler.ts";
 import { navKeys } from "./keys.ts";
 import { errorMessage } from "../util/text.ts";
 import { formatDuration } from "../util/format.ts";
@@ -44,7 +44,8 @@ const ACTIVITY_VIEWS = ["All", "Agents", "Processes", "Todos", "Path", "Schedule
 type ActivityView = typeof ACTIVITY_VIEWS[number];
 
 function jobState(job: Job): string {
-  if (!job.enabled) return "paused";
+  if (exhausted(job)) return "finished at hard limit";
+  if (!job.enabled) return (job.runs ?? 0) >= runLimit(job) ? "paused at run limit" : "paused";
   if (job.phase.kind === "pending") return "waiting for idle";
   if (job.phase.kind === "active") return "running";
   return job.phase.kind;
@@ -57,6 +58,7 @@ function jobDetailLines(job: Job, theme: Theme, width: number): string[] {
     ...field("Schedule", scheduleLabel(job)),
     ...field("Next run", job.nextAt ? `${new Date(job.nextAt).toLocaleString()} · ${formatCountdown(job.nextAt)}` : "none"),
     ...field("State", jobState(job)),
+    ...field("Fires", `${job.runs ?? 0} of ${runLimit(job)} · ${job.totalRuns ?? 0} of ${HARD_MAX_RUNS} in total${job.origin ? ` · created by ${job.origin === "agent" ? "the agent" : "you"}` : ""}`),
   ];
   if (job.phase.kind === "uncertain") lines.push(...field("Why uncertain", job.phase.reason));
   const last = job.lastRun;
@@ -224,7 +226,7 @@ export class ActivityCoordinator {
 		if (!job) return false;
 		if (data === "p") this.control({ action: job.enabled ? "pause" : "resume", id: job.id }, job.enabled ? `Paused ${job.id}.` : `Resumed ${job.id}.`);
 		else if (data === "n") {
-			if (!job.enabled) this.spurNotice = `Resume ${job.id} first; Run now does not override a paused job.`;
+			if (!job.enabled && !exhausted(job)) this.spurNotice = `Resume ${job.id} first; Run now does not override a paused job.`;
 			else this.control({ action: "run", id: job.id }, this.spur.paused ? `Queued ${job.id}; it waits until scheduling resumes (G).` : `Queued ${job.id}; it runs when Pi is idle.`);
 		}
 		else if (data === "d") { this.confirmRemove = job.id; this.spurNotice = `Remove ${job.id}? Y removes it; any other key cancels. Active work is not stopped.`; }

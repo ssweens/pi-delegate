@@ -23,13 +23,27 @@ export const JobSchema = Type.Object({
   enabled: Type.Boolean(),
   phase: PhaseSchema,
   lastRun: Type.Optional(Type.Object({ startedAt: Timestamp, endedAt: Timestamp, aborted: Type.Boolean() })),
+  // Absent on jobs saved before these fields existed: unknown creator, no fires counted, default limit.
+  origin: Type.Optional(Type.Union([Type.Literal("agent"), Type.Literal("user")])),
+  runs: Type.Optional(Type.Integer({ minimum: 0 })),
+  totalRuns: Type.Optional(Type.Integer({ minimum: 0 })),
+  maxRuns: Type.Optional(Type.Integer({ minimum: 1 })),
 });
+export const DEFAULT_MAX_RUNS = 25;
+/** Lifetime fires per job ID. Not configurable and not reset by resume. */
+export const HARD_MAX_RUNS = 100;
 export const SnapshotSchema = Type.Object({ version: Type.Literal(1), paused: Type.Boolean(), jobs: Type.Array(JobSchema) });
 export type Job = Static<typeof JobSchema>;
 export type Timing = Job["timing"];
 export type Snapshot = Static<typeof SnapshotSchema>;
 export type Action = "set" | "list" | "remove" | "pause" | "resume" | "run";
-export interface Request { action: Action; id?: string; name?: string; schedule?: string; prompt?: string; timezone?: string }
+export type Origin = NonNullable<Job["origin"]>;
+export interface Request { action: Action; id?: string; name?: string; schedule?: string; prompt?: string; timezone?: string; maxRuns?: number }
+/** Fires allowed since creation or the last resume from the limit; reaching it pauses the job. */
+export function runLimit(job: Job): number { return Math.min(job.maxRuns ?? DEFAULT_MAX_RUNS, HARD_MAX_RUNS); }
+/** True once a job has used its lifetime fires; it can then only be inspected, edited, or removed. */
+export function exhausted(job: Job): boolean { return (job.totalRuns ?? 0) >= HARD_MAX_RUNS; }
+const exhaustedMessage = (id: string): string => `Spur job ${id} reached Spur's hard limit of ${HARD_MAX_RUNS} fires and cannot run again. If more fires are truly needed, create a new job under a new ID.`;
 
 function cron(timing: Extract<Timing, { kind: "cron" }>): Cron {
   return new Cron(timing.expression, { timezone: timing.timezone, paused: true });
@@ -105,7 +119,7 @@ export class Scheduler {
     }
   }
 
-  apply(request: Request, now: number): void {
+  apply(request: Request, now: number, origin: Origin = "user"): void {
     const { action, id } = request;
     if (action === "list") return;
     if ((action === "pause" || action === "resume") && id === undefined) {
@@ -124,16 +138,24 @@ export class Scheduler {
       const schedule = timing ? { timing, nextAt } : {};
       if (request.name !== undefined && !request.name.trim()) throw new Error("Name must not be blank");
       const name = request.name === undefined ? {} : { name: request.name.trim() };
-      if (job) Object.assign(job, { ...name, prompt: request.prompt, ...schedule });
-      else this.state.jobs.push({ id, ...name, prompt: request.prompt, timing: timing!, nextAt: schedule.nextAt!, enabled: true, phase: { kind: "idle" } });
+      if (request.maxRuns !== undefined && (!Number.isSafeInteger(request.maxRuns) || request.maxRuns < 1 || request.maxRuns > HARD_MAX_RUNS)) throw new Error(`maxRuns must be a whole number from 1 to ${HARD_MAX_RUNS}`);
+      const limit = request.maxRuns === undefined ? {} : { maxRuns: request.maxRuns };
+      if (job) Object.assign(job, { ...name, ...limit, prompt: request.prompt, ...schedule });
+      else this.state.jobs.push({ id, ...name, ...limit, prompt: request.prompt, timing: timing!, nextAt: schedule.nextAt!, enabled: true, phase: { kind: "idle" }, origin, runs: 0, totalRuns: 0 });
       return;
     }
     if (!job) throw new Error(`Unknown spur job: ${id}`);
     switch (action) {
       case "remove": this.state.jobs.splice(this.state.jobs.indexOf(job), 1); break;
       case "pause": job.enabled = false; break;
-      case "resume": job.enabled = true; break;
+      case "resume":
+        if (exhausted(job)) throw new Error(exhaustedMessage(id));
+        job.enabled = true;
+        // Resuming a job stopped by its limit grants a fresh allowance.
+        if ((job.runs ?? 0) >= runLimit(job)) job.runs = 0;
+        break;
       case "run":
+        if (exhausted(job)) throw new Error(exhaustedMessage(id));
         if (job.phase.kind === "idle" || job.phase.kind === "uncertain") job.phase = { kind: "pending", since: now };
         break;
     }
@@ -167,7 +189,12 @@ export class Scheduler {
       if (job.phase.kind !== "pending" || !job.enabled) continue;
       if (!first || (first.phase.kind === "pending" && job.phase.since < first.phase.since)) first = job;
     }
-    if (first) first.phase = { kind: "active", startedAt: now };
+    if (first) {
+      first.phase = { kind: "active", startedAt: now };
+      first.runs = (first.runs ?? 0) + 1;
+      first.totalRuns = (first.totalRuns ?? 0) + 1;
+      if (first.runs >= runLimit(first) || exhausted(first)) first.enabled = false;
+    }
     return first;
   }
 
