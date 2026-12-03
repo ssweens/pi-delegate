@@ -44,8 +44,9 @@ const ACTIVITY_VIEWS = ["All", "Agents", "Processes", "Todos", "Path", "Schedule
 type ActivityView = typeof ACTIVITY_VIEWS[number];
 
 function jobState(job: Job): string {
-  if (exhausted(job)) return "finished at hard limit";
-  if (!job.enabled) return (job.runs ?? 0) >= runLimit(job) ? "paused at run limit" : "paused";
+  if (job.timing.kind === "watch") return job.retired !== undefined ? "stopped, its process ended" : job.report === undefined ? "watching" : job.phase.kind === "idle" ? "reported" : "reporting";
+  if (exhausted(job)) return `ended after ${HARD_MAX_RUNS} runs`;
+  if (!job.enabled) return (job.runs ?? 0) >= runLimit(job) ? "paused at its run limit" : job.stopped ? "paused after you stopped its run" : "paused";
   if (job.phase.kind === "pending") return "waiting for idle";
   if (job.phase.kind === "active") return "running";
   return job.phase.kind;
@@ -58,7 +59,7 @@ function jobDetailLines(job: Job, theme: Theme, width: number): string[] {
     ...field("Schedule", scheduleLabel(job)),
     ...field("Next run", job.nextAt ? `${new Date(job.nextAt).toLocaleString()} · ${formatCountdown(job.nextAt)}` : "none"),
     ...field("State", jobState(job)),
-    ...field("Fires", `${job.runs ?? 0} of ${runLimit(job)} · ${job.totalRuns ?? 0} of ${HARD_MAX_RUNS} in total${job.origin ? ` · created by ${job.origin === "agent" ? "the agent" : "you"}` : ""}`),
+    ...field("Runs", `${job.runs ?? 0} of ${runLimit(job)} · ${job.totalRuns ?? 0} of ${HARD_MAX_RUNS} in all${job.origin ? ` · created by ${job.origin === "agent" ? "the agent" : "you"}` : ""}`),
   ];
   if (job.phase.kind === "uncertain") lines.push(...field("Why uncertain", job.phase.reason));
   const last = job.lastRun;
@@ -191,7 +192,7 @@ export class ActivityCoordinator {
 		this.tui?.requestRender();
 	}
 
-	/** The spur tool's own `manage`, so the Schedules tab changes jobs through the same validation and save. */
+	/** The checkin and cron tools' own `manage`, so the Schedules tab changes jobs through the same validation and save. */
 	setSpurControl(control: (request: Request) => string): void { this.spurControl = control; }
 
 	/** Keys for the full-size Activity tab. Returns false for keys the Path view should handle. */
@@ -256,7 +257,7 @@ export class ActivityCoordinator {
 	private scheduleLines(theme: Theme, width: number, detailed: boolean): string[] {
 		const jobs = this.spur.jobs;
 		const lines = wrapTextWithAnsi(theme.bold(theme.fg("accent", "Schedules")) + theme.fg("muted", ` · scheduling ${this.spur.paused ? "paused" : "on"}`), width);
-		if (!jobs.length) return [...lines, ...wrapTextWithAnsi(theme.fg("muted", "No scheduled jobs. Ask the agent to schedule one with the spur tool."), width),
+		if (!jobs.length) return [...lines, ...wrapTextWithAnsi(theme.fg("muted", "No scheduled jobs. Ask the agent to schedule one with its checkin or cron tool."), width),
 			...(detailed && this.spurNotice ? ["", ...wrapTextWithAnsi(theme.fg("accent", this.spurNotice), width)] : [])];
 		this.selectedJob = Math.min(this.selectedJob, jobs.length - 1);
 		for (const [index, job] of jobs.entries()) {

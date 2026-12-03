@@ -140,6 +140,14 @@ async function stop(run: Run, status: ProcessRunView["status"]): Promise<boolean
 	run.stopping = work;
 	try { return await work; } finally { if (run.stopping === work) delete run.stopping; }
 }
+/**
+ * A process run of this Pi process by its id, for a watcher (spur/logic.ts): where its output goes and whether it still
+ * runs. Not checked against an owner: the id is the capability, as it is for the output file's path.
+ */
+export function processRun(id: string): Pick<ProcessRunView, "outputFile" | "status" | "exitCode" | "signal"> | undefined {
+	const run = runs.get(id);
+	return run && { outputFile: run.outputFile, status: run.status, exitCode: run.exitCode, signal: run.signal };
+}
 export class ProcessBackend {
 	readonly name = "process" as const;
 	private readonly store: RunStore<Run, Fields> = new RunStore<Run, Fields>({

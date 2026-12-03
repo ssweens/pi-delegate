@@ -324,6 +324,27 @@ The `todo` tool and `/todo` command are owned by pi-delegate. Optional `work: {m
 
 Todo state writes use the `pi_delegate.todo` session-entry namespace. Each in-process Pi child stores its todos in its own session; existing `pi_omp.todo` entries are read-only migration input. Automatic reminders are disabled by default and apply only to the root parent. Enable them with `/delegate settings` → **Todo reminders** or set `{"todo":{"reminders":true}}` in `~/.pi/agent/pi-delegate.json`. Reminders are capped at two per session and suppressed on abort, while the assistant is asking a question, while a child will wake the parent, and when the unchanged todo state was already reminded. Unrelated tool results do not re-arm a reminder; a todo-state change does.
 
+## Scheduled jobs: `checkin`, `cron` and `watch`
+
+Three tools send a message back to the agent in this conversation while Pi stays open. They have the same names, fields, actions, messages and limits as Chonk's jobs (Chonk's intent 0055); a change to one is carried to the other. The scheduler under them is Spur (`src/spur/`).
+
+- **`checkin`**: once after `minutes` or at `at` (an ISO date and time with its offset); with `everyMinutes` it repeats, first after `minutes` when given.
+- **`cron`**: a standard 5-field expression, read in local time unless `timezone` names an IANA zone. A saved six-field job still loads; a new one is refused.
+- **Actions, in both:** `set`, `list`, `cancel`, `pause`, `resume`, `run`. `set` without an `id` makes a job with a generated id (`job_…`); `set` with an `id` changes that job and keeps its run count. `pause` and `resume` without an `id` stop and restart all scheduling. A resume goes on at the next run and never fires a missed one.
+- **`watch`**: one message when a condition holds or `timeoutMinutes` pass (default 240). `target` is the runId of a process started with `delegate` (its output) or a file path. `until` is `match` (a whole line matches the pattern), `idle` (nothing written for `idleSeconds`; a sign of a stall, not proof the work finished) or `exists` (the file is there).
+  - `match` reads the whole lines written since the last look, so a line is not missed between looks or cut in two. For a run every line since it started counts; for a file path only lines written from now on, unless `from` says otherwise.
+  - `match` and `idle` wait for a file that is not there yet.
+  - The report is `[watch <target>] <reason> · <note>`, the line that matched, and the last 40 lines.
+  - A watch on a run ends silently if its process ends first, after one last read of the output: the process's own completion notice says how it ended. There is no `until: exit`.
+  - A watcher reports once and is only listed or cancelled. It looks only while Pi is open and scheduling is on; the deadline keeps running through a pause, and after a reload it starts again from where `from` says.
+- **A run** posts `[check-in <id>] <note>` or `[cron <id>] <note>` when Pi is idle. A repeating job adds which run it is and the call that cancels it.
+- **Run limit:** a job pauses itself after `maxRuns` runs (default 25, at most 100). Resume, by the agent's tool or P on the Schedules tab, allows that many more. After 100 runs in all the job ends; the agent sets a new one only if the work still needs it.
+- **Who made it:** a job records whether the agent or the user made it. The agent is told to cancel its own jobs when their purpose is met, and to ask before touching the user's.
+
+- **Which to use:** `checkin` and `cron` say it. `delegate_ctl wait` to wait for a child or a process, `watch` for a line in a process's output, quiet output or a file to appear, a one-time check-in to look once, a repeating job to look for a while. A schedule the user wants to keep does not belong here: these jobs end when Pi closes.
+
+Jobs, their run counts and their states are on the Schedules tab of the Activity view. Escape during a repeating job's turn pauses that job, not all scheduling; the tab says why a job is paused.
+
 ## Away recap
 
 After settled work has been idle for five minutes by default, `/recap` summarizes the current work in the shared Activity widget. It requires three user turns and two new messages since the last recap, an empty draft, and no active or pending parent or delegate work.

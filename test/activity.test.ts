@@ -164,7 +164,7 @@ test("full-size Activity has a tab per section and Schedules controls jobs throu
 	assert.match(schedules, /› sugg-watch/);
 	assert.match(schedules, /Schedule: Every 6 minutes/);
 	assert.match(schedules, /Last run: never/);
-	assert.match(schedules, /Fires: 0 of 25 · 0 of 100 in total/);
+	assert.match(schedules, /Runs: 0 of 25 · 0 of 100 in all/);
 	assert.match(schedules, /and report changes\./);
 	assert.doesNotMatch(schedules, /Agents\n/);
 	assert.equal(owner.activityInput("p"), true);

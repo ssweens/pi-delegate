@@ -7,6 +7,17 @@ const TimingSchema = Type.Union([
   Type.Object({ kind: Type.Literal("interval"), milliseconds: Type.Number({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER }) }),
   Type.Object({ kind: Type.Literal("once"), at: Timestamp }),
   Type.Object({ kind: Type.Literal("cron"), expression: Type.String(), timezone: Type.Optional(Type.String()) }),
+  // A watcher has no time of its own: it runs once, when its file meets the condition or `deadline` passes (watch.ts).
+  Type.Object({
+    kind: Type.Literal("watch"), target: Type.String({ minLength: 1 }), until: Type.Union([Type.Literal("idle"), Type.Literal("match"), Type.Literal("exists")]), pattern: Type.Optional(Type.String()),
+    /** The file looked at, absolute: `target` itself, or the output file of the process run `target` names. */
+    file: Type.String({ minLength: 1 }),
+    /** The delegate process run `target` names: when it ends, so does the watch, without a message of its own. */
+    run: Type.Optional(Type.String()),
+    /** match: whether what the file held when the watch was set counts (`start`) or only what is written after (`now`). */
+    from: Type.Union([Type.Literal("start"), Type.Literal("now")]),
+    idleSeconds: Type.Number({ minimum: 1 }), intervalSeconds: Type.Number({ minimum: 1 }), deadline: Timestamp,
+  }),
 ]);
 const PhaseSchema = Type.Union([
   Type.Object({ kind: Type.Literal("idle") }),
@@ -23,27 +34,34 @@ export const JobSchema = Type.Object({
   enabled: Type.Boolean(),
   phase: PhaseSchema,
   lastRun: Type.Optional(Type.Object({ startedAt: Timestamp, endedAt: Timestamp, aborted: Type.Boolean() })),
-  // Absent on jobs saved before these fields existed: unknown creator, no fires counted, default limit.
+  // Absent on jobs saved before these fields existed: unknown creator, no runs counted, default limit.
   origin: Type.Optional(Type.Union([Type.Literal("agent"), Type.Literal("user")])),
   runs: Type.Optional(Type.Integer({ minimum: 0 })),
   totalRuns: Type.Optional(Type.Integer({ minimum: 0 })),
+  /** Paused because the user stopped a turn one of its runs started. Cleared when it is paused or resumed by hand. */
+  stopped: Type.Optional(Type.Boolean()),
+  /** A watcher's report, once its condition held: what its one run posts. Present: it has finished watching. */
+  report: Type.Optional(Type.String()),
+  /** Why a watcher stopped watching without a report: its process ended, and Pi's own notice says how. */
+  retired: Type.Optional(Type.String()),
   maxRuns: Type.Optional(Type.Integer({ minimum: 1 })),
 });
 export const DEFAULT_MAX_RUNS = 25;
-/** Lifetime fires per job ID. Not configurable and not reset by resume. */
+/** The most a job ever runs. Not configurable and not reset by resume. */
 export const HARD_MAX_RUNS = 100;
 export const SnapshotSchema = Type.Object({ version: Type.Literal(1), paused: Type.Boolean(), jobs: Type.Array(JobSchema) });
 export type Job = Static<typeof JobSchema>;
 export type Timing = Job["timing"];
 export type Snapshot = Static<typeof SnapshotSchema>;
+export type WatchSpec = Omit<Extract<Timing, { kind: "watch" }>, "kind">;
 export type Action = "set" | "list" | "remove" | "pause" | "resume" | "run";
 export type Origin = NonNullable<Job["origin"]>;
-export interface Request { action: Action; id?: string; name?: string; schedule?: string; prompt?: string; timezone?: string; maxRuns?: number }
-/** Fires allowed since creation or the last resume from the limit; reaching it pauses the job. */
+export interface Request { action: Action; id?: string; name?: string; schedule?: string; prompt?: string; timezone?: string; maxRuns?: number; /** set, a repeating interval: when its first run is, if not one interval from now. */ firstAt?: number; /** set: make a watcher instead of a timed job. */ watch?: WatchSpec }
+/** Runs allowed since creation or the last resume from the limit; reaching it pauses the job. */
 export function runLimit(job: Job): number { return Math.min(job.maxRuns ?? DEFAULT_MAX_RUNS, HARD_MAX_RUNS); }
-/** True once a job has used its lifetime fires; it can then only be inspected, edited, or removed. */
+/** True once a job has run the most a job ever runs; it can then only be listed, changed, or cancelled. */
 export function exhausted(job: Job): boolean { return (job.totalRuns ?? 0) >= HARD_MAX_RUNS; }
-const exhaustedMessage = (id: string): string => `Spur job ${id} reached Spur's hard limit of ${HARD_MAX_RUNS} fires and cannot run again. If more fires are truly needed, create a new job under a new ID.`;
+const exhaustedMessage = (id: string): string => `${id} has run ${HARD_MAX_RUNS} times, the most a job runs, and has ended. If the work truly still needs it, set a new one.`;
 
 function cron(timing: Extract<Timing, { kind: "cron" }>): Cron {
   return new Cron(timing.expression, { timezone: timing.timezone, paused: true });
@@ -68,7 +86,7 @@ export function parseSchedule(schedule: string, now: number, timezone?: string, 
     if (expected && timing.kind !== expected) throw new Error("Schedule does not match the selected kind");
     return timing;
   } catch (error) {
-    const message = expected === "cron" ? "Cron: enter a valid five- or six-field cron expression." : expected === "interval" ? "Repeat amount: enter a positive number without a + sign or units." : expected === "once" ? "Once: enter a valid positive amount or date and time." : String(error instanceof Error ? error.message : error);
+    const message = expected === "cron" ? "Cron: enter a valid five-field cron expression." : expected === "interval" ? "Repeat amount: enter a positive number without a + sign or units." : expected === "once" ? "Once: enter a valid positive amount or date and time." : String(error instanceof Error ? error.message : error);
     throw new ScheduleError("schedule", message);
   }
 }
@@ -93,13 +111,15 @@ function parseTiming(schedule: string, now: number, timezone?: string): Timing {
     if (!Number.isFinite(at) || at < 0 || day < 1 || day > days) throw new Error("Invalid timestamp");
     return { kind: "once", at };
   }
-  if (![5, 6].includes(text.split(/\s+/).length)) throw new Error("Use a duration, +duration, ISO timestamp with offset, or five-/six-field cron");
+  // Five fields only: a seconds field makes a job that runs every few seconds. Saved six-field jobs still load (restore).
+  if (text.split(/\s+/).length !== 5) throw new Error("a cron expression has 5 fields (minute hour day-of-month month day-of-week)");
   const timing: Timing = { kind: "cron", expression: text, ...(timezone ? { timezone } : {}) };
   cron(timing);
   return timing;
 }
 
 function next(timing: Timing, now: number): number | null {
+  if (timing.kind === "watch") return null;
   if (timing.kind === "once") return timing.at;
   if (timing.kind === "interval") return now + timing.milliseconds;
   return cron(timing).nextRun(new Date(now))?.getTime() ?? null;
@@ -112,7 +132,7 @@ export class Scheduler {
     if (!Check(SnapshotSchema, value)) throw new Error("Invalid spur snapshot");
     if (new Set(value.jobs.map((job) => job.id)).size !== value.jobs.length) throw new Error("Duplicate spur IDs in snapshot");
     if (value.jobs.filter((job) => job.phase.kind === "active").length > 1) throw new Error("Multiple active jobs in snapshot");
-    for (const job of value.jobs) if (job.timing.kind === "cron") parseSchedule(job.timing.expression, 0, job.timing.timezone);
+    for (const job of value.jobs) if (job.timing.kind === "cron") cron(job.timing);
     this.state = structuredClone(value);
     for (const job of this.state.jobs) {
       if (job.phase.kind === "active") job.phase = { kind: "uncertain", startedAt: job.phase.startedAt, reason: "Recovered active run; effects may already have occurred. Use run to acknowledge rerun risk." };
@@ -124,16 +144,19 @@ export class Scheduler {
     if (action === "list") return;
     if ((action === "pause" || action === "resume") && id === undefined) {
       this.state.paused = action === "pause";
+      // Runs that came due while all scheduling was paused are skipped: each job goes on at its next one.
+      if (action === "resume") for (const job of this.state.jobs) if (job.enabled) this.advance(job, now);
       return;
     }
     if (!id || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(id)) throw new Error("A stable ID of 1-64 letters, digits, dots, underscores, or hyphens is required");
     const job = this.state.jobs.find((item) => item.id === id);
     if (action === "set") {
       if (!request.prompt?.trim()) throw new Error("set requires prompt");
-      if (!job && request.schedule === undefined) throw new Error("Creating a job requires schedule");
+      if (job?.timing.kind === "watch" || (job && request.watch)) throw new Error(`${id} cannot be changed into or from a watcher: cancel it and set a new one`);
+      if (!job && request.schedule === undefined && !request.watch) throw new Error("Creating a job requires schedule");
       if (request.schedule === undefined && request.timezone !== undefined) throw new Error("Changing timezone requires schedule");
-      const timing = request.schedule === undefined ? undefined : parseSchedule(request.schedule, now, request.timezone);
-      const nextAt = timing ? next(timing, now) : undefined;
+      const timing: Timing | undefined = request.watch ? { kind: "watch", ...request.watch } : request.schedule === undefined ? undefined : parseSchedule(request.schedule, now, request.timezone);
+      const nextAt = timing ? (timing.kind === "interval" && request.firstAt !== undefined ? request.firstAt : next(timing, now)) : undefined;
       if (timing?.kind === "cron" && nextAt === null) throw new ScheduleError("schedule", "Cron: this expression has no future occurrence.");
       const schedule = timing ? { timing, nextAt } : {};
       if (request.name !== undefined && !request.name.trim()) throw new Error("Name must not be blank");
@@ -144,13 +167,17 @@ export class Scheduler {
       else this.state.jobs.push({ id, ...name, ...limit, prompt: request.prompt, timing: timing!, nextAt: schedule.nextAt!, enabled: true, phase: { kind: "idle" }, origin, runs: 0, totalRuns: 0 });
       return;
     }
-    if (!job) throw new Error(`Unknown spur job: ${id}`);
+    if (!job) throw new Error(`no job ${id}`);
+    if (job.timing.kind === "watch" && action !== "remove") throw new Error(`${id} is a watcher: it can only be cancelled`);
     switch (action) {
       case "remove": this.state.jobs.splice(this.state.jobs.indexOf(job), 1); break;
-      case "pause": job.enabled = false; break;
+      case "pause": job.enabled = false; delete job.stopped; break;
       case "resume":
         if (exhausted(job)) throw new Error(exhaustedMessage(id));
         job.enabled = true;
+        delete job.stopped;
+        // A run that came due while it was paused is skipped: it goes on at its next one, as Chonk's jobs do.
+        this.advance(job, now);
         // Resuming a job stopped by its limit grants a fresh allowance.
         if ((job.runs ?? 0) >= runLimit(job)) job.runs = 0;
         break;
@@ -163,7 +190,7 @@ export class Scheduler {
 
   private advance(job: Job, now: number): boolean {
     if (job.nextAt === null || job.nextAt > now) return false;
-    if (job.timing.kind === "once") job.nextAt = null;
+    if (job.timing.kind === "once" || job.timing.kind === "watch") job.nextAt = null;
     else if (job.timing.kind === "cron") job.nextAt = next(job.timing, now);
     else job.nextAt += (Math.floor((now - job.nextAt) / job.timing.milliseconds) + 1) * job.timing.milliseconds;
     return true;
@@ -171,6 +198,8 @@ export class Scheduler {
 
   tick(now: number): boolean {
     let changed = false;
+    // While all scheduling is paused nothing comes due; resume skips what was missed.
+    if (this.state.paused) return changed;
     for (const job of this.state.jobs) {
       if (!job.enabled) continue;
       const dueAt = job.nextAt;
@@ -198,16 +227,38 @@ export class Scheduler {
     return first;
   }
 
-  settle(now: number, aborted: boolean): void {
-    let hadActive = false;
+  /** The active run ended. Aborted: a repeating job is paused, since the user stopped it; the others go on. Returns the job it paused. */
+  settle(now: number, aborted: boolean): Job | undefined {
+    let stopped: Job | undefined;
     for (const job of this.state.jobs) {
       if (job.phase.kind !== "active") continue;
-      hadActive = true;
       this.advance(job, now);
       job.lastRun = { startedAt: job.phase.startedAt, endedAt: now, aborted };
       job.phase = { kind: "idle" };
+      if (aborted && job.timing.kind !== "once" && job.timing.kind !== "watch" && job.enabled) {
+        job.enabled = false;
+        job.stopped = true;
+        stopped = job;
+      }
     }
-    if (aborted && hadActive) this.state.paused = true;
+    return stopped;
+  }
+
+  /** A watcher's condition held (or its deadline passed): its report waits to be posted, and it watches no more. */
+  report(id: string, text: string, now: number): boolean {
+    const job = this.state.jobs.find((item) => item.id === id);
+    if (!job || job.timing.kind !== "watch" || job.report !== undefined || job.retired !== undefined) return false;
+    job.report = text;
+    if (job.phase.kind === "idle") job.phase = { kind: "pending", since: now };
+    return true;
+  }
+
+  /** A watcher's process ended before its condition held: it watches no more and posts nothing. */
+  retire(id: string, reason: string): boolean {
+    const job = this.state.jobs.find((item) => item.id === id);
+    if (!job || job.timing.kind !== "watch" || job.report !== undefined || job.retired !== undefined) return false;
+    job.retired = reason;
+    return true;
   }
 
   orphan(): boolean {
@@ -234,6 +285,7 @@ function durationUnit(milliseconds: number) {
   return best;
 }
 function timingLabel(timing: Timing): string {
+  if (timing.kind === "watch") return `watch ${timing.target} until ${timing.until}${timing.pattern ? ` /${timing.pattern}/` : ""}`;
   if (timing.kind === "once") return `Once at ${new Date(timing.at).toLocaleString()}`;
   if (timing.kind === "cron") return `Cron ${timing.expression}${timing.timezone ? ` · ${timing.timezone}` : ""}`;
   const unit = durationUnit(timing.milliseconds);

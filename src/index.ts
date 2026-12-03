@@ -1244,7 +1244,7 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 				try {
 					storageDirForManager(ctx.sessionManager);
 					const v = await processes.start({ ...start.value, cwd: start.value.cwd ?? ctx.cwd }, signal, _id === "user-command" ? { userStarted: true } : {});
-					return { content: [{ type: "text", text: `${processText(v, false)}\n${START_HINT}` }], details: v };
+					return { content: [{ type: "text", text: `${processText(v, false)}\n${START_HINT} To be told before it ends, when its output shows a line or goes quiet, use watch with target "${v.id}".` }], details: v };
 				} catch (error) { return failed(error); }
 			}
 			if (start.value.backend === "acp") {
