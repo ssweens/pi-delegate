@@ -35,7 +35,7 @@ export const ACP_ONLY_FIELDS = ["agent", "sessionId", "executionEnvironment", "m
 /** Accepted only with backend "acp" and agent "amp". On any other agent each one is an error. */
 export const AMP_ONLY_FIELDS = ["mode"] as const;
 /** Accepted only with backend "pi". An ACP child cannot receive the parent conversation. */
-export const PI_ONLY_FIELDS = ["context", "runtime", "tui", "omitAgentsMd", "work"] as const;
+export const PI_ONLY_FIELDS = ["context", "runtime", "tui", "omitAgentsMd", "work", "set"] as const;
 /** Opening an existing native session keeps its settings: these are creation-only (Coordinator rule). */
 export const OPEN_FORBIDDEN_FIELDS = ["role", "model", "mode"] as const;
 
@@ -54,6 +54,8 @@ export interface PiStartInput extends CommonStartInput {
 	task: string;
 	/** provider/id[:thinking] */
 	model?: string;
+	/** A named model set to take this launch's approved default from, instead of the active set. Not with `model`. */
+	set?: string;
 	/** Override only reasoning effort on an in-process Pi launch. */
 	thinking?: (typeof PI_LAUNCH_THINKING_LEVELS)[number];
 	context?: "fork" | "fresh";
@@ -484,7 +486,7 @@ export function validateStartInput(raw: Record<string, unknown>): Validated<Star
 	if (!common.ok) return common;
 
 	if (backend.value === "process") {
-		for (const field of ["role", "model", "thinking", "context", "omitAgentsMd", "agent", "sessionId", "runtime", "tui", "mode", "firstDeliverableMin", "executionEnvironment", "reason", "work"]) {
+		for (const field of ["role", "model", "thinking", "context", "omitAgentsMd", "agent", "sessionId", "runtime", "tui", "mode", "firstDeliverableMin", "executionEnvironment", "reason", "work", "set"]) {
 			if (raw[field] !== undefined) return fail("INPUT_INVALID", `${field} is not supported on backend process`, field);
 		}
 		if (!isNonEmptyString(raw.command)) return fail("INPUT_INVALID", "command is required with backend process", "command");
@@ -517,6 +519,12 @@ export function validateStartInput(raw: Record<string, unknown>): Validated<Star
 		if (raw.model !== undefined) {
 			if (!isNonEmptyString(raw.model)) return fail("INPUT_INVALID", "model must be a non-empty string", "model");
 			value.model = raw.model;
+		}
+		if (raw.set !== undefined) {
+			if (!isNonEmptyString(raw.set)) return fail("INPUT_INVALID", "set must be a non-empty model set name", "set");
+			if (raw.model !== undefined) return fail("INPUT_INVALID", "set picks the role's approved model from a model set; model already names one. Pass one of them", "set");
+			if (raw.tui !== undefined) return fail("INPUT_INVALID", "a tui child's model comes from its agent template; set does not apply", "set");
+			value.set = raw.set;
 		}
 		if (raw.thinking !== undefined) {
 			if (!isOneOf(PI_LAUNCH_THINKING_LEVELS, raw.thinking)) return fail("INPUT_INVALID", `thinking must be one of ${PI_LAUNCH_THINKING_LEVELS.join(", ")}`, "thinking");

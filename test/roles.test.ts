@@ -30,6 +30,14 @@ test("the default worker and reviewer roles can maintain private todos", () => {
 	assert(roles.get("reviewer")?.tools?.includes("todo"));
 });
 
+test("the bundled oracle is read-only, fresh and names no model of its own", () => {
+	const oracle = loadRoles("/nowhere", false, AGENT_DIR).get("oracle")!;
+	assert.deepEqual(oracle.tools?.filter((tool) => ["edit", "write", "delegate"].includes(tool)), []);
+	assert.equal(oracle.context, "fresh");
+	assert.equal(oracle.thinking, "high");
+	assert.equal(oracle.models, undefined, "its model is the user's approval, per model set");
+});
+
 test("tildify shortens only a leading home directory", () => {
 	const home = process.env.HOME!;
 	assert.equal(tildify(join(home, "x", "y")), "~/x/y");

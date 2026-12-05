@@ -24,7 +24,7 @@ On the pi backend, `role` and `task` are required, and it runs `role` on `task` 
 - `thinking: "low"` — in-process Pi launches only. Override effort without selecting a model or changing its approval. Omit it to keep existing defaults. If `model` includes an explicit suffix, it must match. Process, ACP, and Oven/TUI launches reject this field. It does not change steer.
 - Background handoff — records the run and returns its id before child resource preparation or model work. Do independent work; unjoined completion wakes the parent via `sendMessage(followUp, triggerTurn)`. Use `delegate_ctl wait` only when dependent work needs the result.
 
-**`delegate_ctl({ action: models|deals|rate|approve|roles|status|result|wait|steer|cancel|close, runId?, runIds?, mode?, message?, model?, restart?, timeoutMs?, force?, discardPersistentState?, observe?, ratings? })`**
+**`delegate_ctl({ action: models|deals|rate|approve|roles|status|result|wait|steer|cancel|close, runId?, runIds?, mode?, message?, model?, set?, restart?, timeoutMs?, force?, discardPersistentState?, observe?, ratings? })`**
 `status`, `result`, `wait`, and `cancel` work on all three backends. `steer` works on agent runs. `close` is ACP-only. `wait` with `runIds` and `mode` joins any mixture of pi, ACP, and process runs. The rest of this section covers `models` and `rate`.
 
 `models` without a `runId` reports each role's approved default, anything that blocks automatic use, an optional upgrade, and non-blocking notices. It also shows ratings and the available catalog across enabled providers: `provider/id`, reasoning, context window, and $/M input/output. It does not merge provider routes or rank them by price. The same weights on a subscription, a metered API, a local box, and a free tier are different offerings.
@@ -63,6 +63,8 @@ The Activity box includes Processes with title, state, elapsed time, and exit co
 Commands survive turns and `/reload`. Quitting or replacing the parent session stops its owned commands. Reopening reads records without replay or PID adoption. A command whose owner was lost is `interrupted`, with an unknown outcome. Cleanup signals only owned child handles and verified descendants; cleanup failure is reported, not treated as success. This does not guarantee cleanup of every daemon.
 
 ## Roles
+
+The package ships four roles: `scout` (recon), `worker` (implementation), `reviewer` (review of a change set against a goal) and `oracle` (a second opinion on a decision, plan or diagnosis; read-only, fresh context, high reasoning). `oracle` names no model: approve a frontier offering for it, in each [model set](#model-sets) where it should differ. With none approved it runs on your current model, which is not an independent opinion.
 
 A role is a Markdown file with frontmatter. These directories are read in order, and a later file overrides an earlier one with the same `name`: the package's `roles/`, `~/.pi/agent/agents/`, `~/.agents/agents/`, and the project's `.pi/agents/` when the project is trusted. `delegate_ctl roles` lists what is loaded. It shows a role whose tools allow `delegate` but not `edit` or `write` as `delegates; can write via children`, because the children it starts can be writers. A role with no `tools` line shows as `every tool`.
 
@@ -417,7 +419,7 @@ A child runs on the parent's catalog, including providers that extensions regist
 
 ## Model approval
 
-`delegate` resolves a Pi model in this order: explicit `model:` → the role's approved default → the role file's model list (see [Roles](#roles)) → your current model. Before automatically using an approved default, it applies the same checks as `delegate_ctl models`:
+`delegate` resolves a Pi model in this order: explicit `model:` → the role's approval in the launch's or the active [model set](#model-sets) → the role's approved default → the role file's model list (see [Roles](#roles)) → your current model. Before automatically using an approved default, it applies the same checks as `delegate_ctl models`:
 
 - **New upgrade candidate:** a usable higher version on the same provider, family, tier, and release channel that wasn't in the role's last reviewed catalog. One candidate is enough.
 - **Catalog growth:** at least five distinct usable model IDs have been added since this role's last review. Additional provider routes for an existing ID don't count. This catches changes the version matcher can't classify.
@@ -426,6 +428,24 @@ A child runs on the parent's catalog, including providers that extensions regist
 Any of these returns `MODEL_REVIEW_REQUIRED`; no child starts, and Pi doesn't switch models. Retirement dates, approval age, unavailable live data, and smaller price changes don't trigger review. A default missing from the usable registry still returns `MODEL_UNAVAILABLE` if no review is due.
 
 `delegate_ctl action=approve role= model= message=` saves the approved offering, rates, and reviewed catalog for that role in `~/.pi/agent/pi-delegate.json` after the user agrees. To keep the current model after review, approve the same offering again. Other roles' baselines are unchanged. For OpenRouter, automatic use checks the live catalog (10-minute success cache, one minute on errors); offline launch uses only cached live data or registry data. Rate drift compares input/output token rates; where OpenRouter publishes timed overrides, it compares the highest listed scheduled rates so the clock alone doesn't trigger a block. Unverified live data is not treated as drift. Use [`/skill:delegate-model-setup`](skills/delegate-model-setup/SKILL.md) to review choices or authorize a one-time override.
+
+### Model sets
+
+A model set is a named group of approved role models, for example one per provider:
+
+| | `scout` | `worker` | `reviewer` | `oracle` |
+| --- | --- | --- | --- | --- |
+| base default | approved | approved | approved | |
+| set `anthropic` | approved | approved | | approved |
+| set `codex` | approved | | approved | approved |
+
+- **Create or extend a set:** `delegate_ctl action=approve role= model= set=<name> message=`, after you agree, as for a base default. A set exists once it holds one approval. Names use letters, digits, `_`, `.` and `-`.
+- **Make a set active:** `/delegate set <name>`, or **Model set** in `/delegate settings`. `/delegate set none` turns sets off, and `/delegate set` lists them. Only you change the active set; the agent has no call for it. It applies from the next `delegate` call, to nested children too.
+- **Use a set for one launch:** `delegate({ role, task, set: "<name>" })`. An unknown name, or `set` together with `model`, fails `INPUT_INVALID`.
+- **A role the set does not name** runs on its base approved default, then the role file's list, then your current model, as without a set. A set is an overlay, not a fence: to keep a role off another provider, approve it in that set.
+- Each set approval has its own rates and reviewed catalog, and gets the same review checks before use. `delegate_ctl models` lists set approvals as `set/role` and names the active set.
+
+To remove a set or one of its entries, edit `defaults.sets` in `~/.pi/agent/pi-delegate.json`. Sets apply to Pi children; ACP agents and hosted TUIs choose their own models.
 
 ## Activity overview
 
@@ -457,10 +477,11 @@ The child transcript uses Pi's own assistant/user message, built-in tool, and ed
 | Max depth | 1–8 (see [Nested delegation](#nested-delegation)) | 3 |
 | Max running | No limit, 2, 4, 8, 16, 32, 64: unsettled runs of both backends at once, across the whole tree. A start or revival over the limit fails with `CONCURRENCY_LIMIT`; nothing is queued, and the agent can `wait` for one to finish. | 16 |
 | Model picking | **First scoped** or **First available**, for role model lists (see [Roles](#roles)) | First scoped |
+| Model set | **None** or a defined [model set](#model-sets) | None |
 | Roles | Each role's models, what it would run on now, and its file. Read only. | |
 | Path | Path's own settings panel, as `/path settings` opens it. | |
 | Todo reminders | **Off** or **On**. When on, send a bounded follow-up after a turn ends with open todo items. The todo tool, command and widget work either way. | Off |
-| Restore defaults | Resets delegation and todo rows; Path's settings, approved defaults and ratings are kept. | |
+| Restore defaults | Resets delegation and todo rows, the active model set included; Path's settings, approved defaults, model sets and ratings are kept. | |
 
 The mode applies from the main session's next turn, the limits and model picking from the next `delegate` call. No reload is needed.
 

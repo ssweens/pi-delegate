@@ -22,7 +22,7 @@ const required = [
 	"src/mom/index.ts", "src/mom/mom-tools.ts", "src/trail/watcher.ts", "src/trail/record.ts", "src/mom/modes.ts", "src/mom/v2.ts", "src/mom/classify.ts", "src/mom/model-picker.ts", "src/ui/activity.ts", "src/ui/panel.ts", "src/work/projection.ts",
 	"src/acp-backend.ts", "src/acp/runtime/acpx-runtime.ts", "src/acp/domain/types.ts",
 	...runtimeBinaries, runtimeModule,
-	"skills/delegation/SKILL.md", "skills/delegate-model-setup/SKILL.md", "roles/scout.md", "roles/worker.md", "roles/reviewer.md", "docs/ARCHITECTURE.md",
+	"skills/delegation/SKILL.md", "skills/delegate-model-setup/SKILL.md", "roles/scout.md", "roles/worker.md", "roles/reviewer.md", "roles/oracle.md", "docs/ARCHITECTURE.md",
 ];
 const walk = (dir: string): string[] => readdirSync(join(repo, dir), { withFileTypes: true }).flatMap((entry) => entry.isDirectory() ? walk(`${dir}/${entry.name}`) : [`${dir}/${entry.name}`]);
 const inside = (child: string, parent: string) => child === parent || child.startsWith(parent + sep);
@@ -74,7 +74,7 @@ try {
 	const installed = result.extensions.find((extension) => extension.tools.has("delegate")); assert(installed);
 	const { loadRoles } = await import(pathToFileURL(join(dirname(installed.path), "roles.ts")).href);
 	const roles = loadRoles(cwd, false, env.PI_CODING_AGENT_DIR);
-	assert.deepEqual([...roles.keys()].sort(), ["reviewer", "scout", "worker"]);
+	assert.deepEqual([...roles.keys()].sort(), ["oracle", "reviewer", "scout", "worker"]);
 
 	// ACP runtime: everything resolves from the installed package, never from this checkout.
 	const installedRoot = realpathSync(resolve(dirname(installed.path), ".."));

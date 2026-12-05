@@ -6,7 +6,7 @@
  *   recap     — away recap controls: enabled and idle threshold (recap-settings.ts)
  *   path      — Path's controls: mode, model, decision model, tracking, continuity, suggestion classes
  *   mom       — Path's former section name: still read (and merged under `path`), never written
- *   defaults  — each role's approved model, rates, and reviewed catalog
+ *   defaults  — each role's approved model, rates, and reviewed catalog, and the named model sets that overlay them
  *   ratings   — researched quality ratings, per exact `provider/id`
  *
  * One file for the package's settings, so there is one place to look and one place to edit. The
@@ -47,7 +47,8 @@ export interface SettingsFile {
 	todo?: Record<string, unknown>;
 	/** Away recap controls, validated by recap-settings.ts. */
 	recap?: Record<string, unknown>;
-	defaults?: { approved?: Record<string, ApprovedDefault>; catalogAtApproval?: string[] };
+	/** `sets` is name → role → approval: a set overlays `approved` for the roles it names. The active set is `delegate.modelSet`. */
+	defaults?: { approved?: Record<string, ApprovedDefault>; catalogAtApproval?: string[]; sets?: Record<string, Record<string, ApprovedDefault>> };
 	ratings?: { updatedAt?: number; entries?: Record<string, RatingEntry> };
 }
 
@@ -97,7 +98,9 @@ export function mergeSettings(current: SettingsFile, patch: SettingsFile): Setti
 		if (legacyCatalog?.length) for (const [role, entry] of Object.entries(approved)) {
 			if (!entry.catalogAtApproval) approved[role] = { ...entry, catalogAtApproval: legacyCatalog };
 		}
-		next.defaults = { approved };
+		const sets = { ...current.defaults?.sets };
+		for (const [name, roles] of Object.entries(patch.defaults.sets ?? {})) sets[name] = { ...sets[name], ...roles };
+		next.defaults = { approved, ...(Object.keys(sets).length ? { sets } : {}) };
 	}
 	if (patch.ratings) next.ratings = { ...current.ratings, ...patch.ratings,
 		entries: { ...current.ratings?.entries, ...patch.ratings.entries } };

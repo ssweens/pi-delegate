@@ -30,6 +30,18 @@ test("concurrent settings writes preserve distinct sections and entries", async 
 	});
 });
 
+test("model sets merge by set and by role, and survive a base approval", async (t) => {
+	const file = join(tempDir("pi-delegate-sets-", t), "pi-delegate.json");
+	const entry = (spec: string) => ({ spec, approvedAt: 1 });
+	await writeSettings({ defaults: { sets: { codex: { scout: entry("codex/small") } } } }, file);
+	await writeSettings({ defaults: { sets: { codex: { oracle: entry("codex/big") }, anthropic: { oracle: entry("anthropic/big") } } } }, file);
+	await writeSettings({ defaults: { approved: { scout: entry("fixture/scout") } } }, file);
+	assert.deepEqual(readSettings(file).defaults, {
+		approved: { scout: entry("fixture/scout") },
+		sets: { codex: { scout: entry("codex/small"), oracle: entry("codex/big") }, anthropic: { oracle: entry("anthropic/big") } },
+	});
+});
+
 test("a section's save validates against its normalizer and keeps the exact error text", async (t) => {
 	const file = join(tempDir("pi-delegate-section-", t), "pi-delegate.json");
 	const section = defineSection("todo", (value) => ({ reminders: isRecord(value) && value.reminders === true }));

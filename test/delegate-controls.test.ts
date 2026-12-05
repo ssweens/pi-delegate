@@ -1,6 +1,6 @@
 import "./setup.ts"; // First: isolates this file from the real home even when run on its own.
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { deferred, harness, provider, sandbox } from "./fixture.ts";
@@ -83,6 +83,44 @@ test("delegate settings: limits, mode, model lists and completion delivery (real
 			const launched = await h.waitLaunch("Approved offering works", { model: undefined });
 			assert.equal(launched.details.status, "complete", launched.content[0].text);
 			assert.equal(launched.details.model, "fixture/fixture");
+			settings({});
+		});
+
+		await t.test("a model set overlays the base default when active or named by the launch; other roles keep the base", async () => {
+			const path = join(box.agentDir, "pi-delegate.json");
+			const file = () => JSON.parse(readFileSync(path, "utf8"));
+			// The base default is unusable, so a completed launch proves the set's entry was used.
+			writeFileSync(path, JSON.stringify({ defaults: { approved: { scout: { spec: "fixture/missing:off", approvedAt: Date.now() } } } }));
+			const unknown = await h.launch("Unknown set", { model: undefined, set: "codex" });
+			assert.match(unknown.content[0].text, /INPUT_INVALID: unknown model set "codex"\. none is defined/);
+			const saved = await h.ctl("approve", undefined, { role: "scout", model: "fixture/fixture:off", set: "codex", message: "Codex set" });
+			assert.match(saved.content[0].text, /scout \u2192 fixture\/fixture:off saved in model set "codex" \(not active/);
+			assert.equal(file().defaults.approved.scout.spec, "fixture/missing:off", "the base default is untouched");
+			assert.equal(file().defaults.sets.codex.scout.spec, "fixture/fixture:off");
+
+			assert.match((await h.launch("Base while no set is active", { model: undefined })).content[0].text, /MODEL_UNAVAILABLE: .*fixture\/missing/);
+			api.script("Named set", { text: "NAMED" });
+			const named = await h.waitLaunch("Named set", { model: undefined, set: "codex" });
+			assert.equal(named.details.status, "complete", named.content[0].text);
+			assert.equal(named.details.model, "fixture/fixture");
+			assert.match((await h.launch("Both", { model: "fixture/fixture", set: "codex" })).content[0].text, /INPUT_INVALID: set picks/);
+
+			await h.commands.get("delegate").handler("set nope", h.ctx());
+			assert.equal(file().delegate?.modelSet, undefined, "an unknown set is not made active");
+			await h.commands.get("delegate").handler("set codex", h.ctx());
+			assert.equal(file().delegate.modelSet, "codex");
+			api.script("Active set", { text: "ACTIVE" });
+			const active = await h.waitLaunch("Active set", { model: undefined });
+			assert.equal(active.details.status, "complete", active.content[0].text);
+			const report = await h.ctl("models");
+			assert.deepEqual(report.details.defaults.approved.map((a: any) => a.role), ["scout", "codex/scout"]);
+			assert.match(report.content[0].text, /MODEL SETS: codex; active: codex\./);
+			assert.match((await h.ctl("roles")).content[0].text, /^active model set: codex\n/);
+			// A role the set does not name still resolves as before: its own list.
+			api.script("Picky in a set", { text: "PICKED" });
+			assert.equal((await h.waitLaunch("Picky in a set", { role: "picky", model: undefined })).details.model, "fixture/fixture");
+			await h.commands.get("delegate").handler("set none", h.ctx());
+			assert.equal(file().delegate.modelSet, "");
 			settings({});
 		});
 

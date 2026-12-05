@@ -21,7 +21,7 @@ const PICKING: Record<ModelPicking, Omit<SettingOption, "value">> = {
 		help: "A role's model: line can list several models, most preferred first. Pick the first one that has credentials, ignoring Pi's scoped models." },
 };
 
-export function delegateRows(current: () => DelegateSettings, save: (change: Partial<DelegateSettings>) => Promise<void>): SettingsRow[] {
+export function delegateRows(current: () => DelegateSettings, save: (change: Partial<DelegateSettings>) => Promise<void>, modelSets: () => string[]): SettingsRow[] {
 	const d = DEFAULT_DELEGATE_SETTINGS;
 	const depths = Array.from({ length: MAX_DEPTH_RANGE.max - MAX_DEPTH_RANGE.min + 1 }, (_, i) => i + MAX_DEPTH_RANGE.min);
 	const parallel = [0, 2, 4, 8, 16, 32, 64];
@@ -47,6 +47,11 @@ export function delegateRows(current: () => DelegateSettings, save: (change: Par
 			help: "How a role's ordered model: list is resolved when a delegate call names no model and the role has no approved default. The run's status says which entry was picked and why earlier ones were skipped.",
 			options: () => (Object.keys(PICKING) as ModelPicking[]).map((value) => ({ value, ...PICKING[value] })),
 			choose: (value) => save({ modelPicking: value as ModelPicking }) },
+		{ id: "modelSet", section: "Delegation", label: "Model set", value: () => current().modelSet || "None", isDefault: () => current().modelSet === d.modelSet,
+			help: "A model set is a named group of approved role models, such as one per provider. The active set's models replace the base approved defaults for the roles it names; other roles keep theirs. A set is created when a model is approved into it. Applies from the next delegate call.",
+			options: () => [{ value: "", label: "None", summary: "base approved defaults", help: "Each role runs on its base approved default. This is the default." },
+				...modelSets().map((name) => ({ value: name, label: name, summary: "overlay this set", help: `Roles named in "${name}" run on its approved models. The Roles page shows what each role runs on now.` }))],
+			choose: (value) => save({ modelSet: value }) },
 	];
 }
 

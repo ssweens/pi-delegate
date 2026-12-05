@@ -11,6 +11,8 @@ test("a missing or malformed delegate section reads as its defaults, field by fi
 	assert.deepEqual(normalizeDelegateSettings([]), DEFAULT_DELEGATE_SETTINGS);
 	assert.deepEqual(normalizeDelegateSettings({ mode: "orchestrator", maxDepth: 99, maxConcurrent: 0, modelPicking: "nope" }),
 		{ ...DEFAULT_DELEGATE_SETTINGS, mode: "orchestrator", maxConcurrent: 0 });
+	assert.equal(normalizeDelegateSettings({ modelSet: "codex" }).modelSet, "codex");
+	assert.equal(normalizeDelegateSettings({ modelSet: "not a name" }).modelSet, "");
 	assert.equal(normalizeDelegateSettings({ maxDepth: 2.5 }).maxDepth, DEFAULT_DELEGATE_SETTINGS.maxDepth, "only whole numbers");
 });
 

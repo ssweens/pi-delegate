@@ -45,7 +45,7 @@ import { installMom } from "./mom/index.js";
 import { activityFor } from "./ui/activity.js";
 import { installSpur } from "./spur/logic.js";
 import { installRecap } from "./recap.ts";
-import { DEFAULT_DELEGATE_SETTINGS, pickModel, readDelegateSettings, saveDelegateSettings } from "./delegate-settings.ts";
+import { DEFAULT_DELEGATE_SETTINGS, MODEL_SET_NAME, pickModel, readDelegateSettings, saveDelegateSettings } from "./delegate-settings.ts";
 import { DEFAULT_TODO_SETTINGS, readTodoSettings, saveTodoSettings } from "./todo-settings.ts";
 import { DEFAULT_RECAP_SETTINGS, formatRecapThreshold, readRecapSettings, saveRecapSettings } from "./recap-settings.ts";
 import type { SettingsRow } from "./ui/settings-panel.ts";
@@ -269,12 +269,21 @@ function trimDangling(messages: any[]): any[] {
 	return out;
 }
 
-function loadDefaults(): Record<string, ApprovedDefault> {
+/** The base approvals per role, and the named model sets that overlay them. */
+function loadModelSets(): { approved: Record<string, ApprovedDefault>; sets: Record<string, Record<string, ApprovedDefault>> } {
 	const defaults = readSettings(SETTINGS_PATH).defaults ?? readLegacySection("defaults", AGENT_DIR);
-	const approved = defaults?.approved ?? {};
+	const approved = defaults?.approved ?? {}, sets = defaults?.sets ?? {};
 	const legacy = defaults?.catalogAtApproval;
-	if (!legacy?.length) return approved;
-	return Object.fromEntries(Object.entries(approved).map(([role, entry]) => [role, entry.catalogAtApproval ? entry : { ...entry, catalogAtApproval: legacy }]));
+	if (!legacy?.length) return { approved, sets };
+	return { approved: Object.fromEntries(Object.entries(approved).map(([role, entry]) => [role, entry.catalogAtApproval ? entry : { ...entry, catalogAtApproval: legacy }])), sets };
+}
+
+const activeModelSet = () => readDelegateSettings(SETTINGS_PATH).modelSet;
+
+/** Each role's approved default: the base, with the named set's entries over it. Without a name, the active set's. */
+function loadDefaults(set: string = activeModelSet()): Record<string, ApprovedDefault> {
+	const { approved, sets } = loadModelSets();
+	return set && sets[set] ? { ...approved, ...sets[set] } : approved;
 }
 
 interface Rating {
@@ -554,7 +563,12 @@ function defaultsFacts(available: ReturnType<typeof availableModels>, live: Live
 	const approved: ModelsDetails["defaults"]["approved"] = [];
 	const drift: string[] = [], upgrades: string[] = [], notices: string[] = [];
 	const newModelIds = Object.create(null) as Record<string, string[]>;
-	for (const [role, entry] of Object.entries(loadDefaults()).sort(([a], [b]) => a.localeCompare(b))) {
+	// Every approval is reviewed, in or out of the active set: a set entry reads `set/role`.
+	const { approved: base, sets } = loadModelSets();
+	const byName = <T,>(o: Record<string, T>) => Object.entries(o).sort(([a], [b]) => a.localeCompare(b));
+	const entries = [...byName(base), ...byName(sets).flatMap(([set, roles]) => byName(roles).map(([role, entry]) => [`${set}/${role}`, entry] as [string, ApprovedDefault]))];
+	const active = activeModelSet();
+	for (const [role, entry] of entries) {
 		const { spec, ageDays, reason, available: currentAvailable, cost, blockers, notices: notes, upgrade, added } = reviewDefault(entry, available, live, now);
 		if (added.length) newModelIds[role] = added;
 		approved.push({ role, spec, ageDays, reason });
@@ -567,12 +581,14 @@ function defaultsFacts(available: ReturnType<typeof availableModels>, live: Live
 		const options = currentAvailable ? "keep current, try once, or make default" : "try once or make default";
 		upgrades.push(`${role}: ${key} — newer same-family/tier candidate; current ${ratesText(cost)} → candidate ${ratesText(upgrade.cost)}; ${rated || aa || "quality unverified"}. Options: ${options}.`);
 	}
-	return { approved, drift, upgrades, notices, newModelIds };
+	const names = Object.keys(sets).sort();
+	return { approved, drift, upgrades, notices, newModelIds, ...(names.length ? { sets: names, activeSet: active } : {}) };
 }
 
-function defaultsReport({ approved, drift, upgrades, notices }: ModelsDetails["defaults"]): string {
+function defaultsReport({ approved, drift, upgrades, notices, sets, activeSet }: ModelsDetails["defaults"]): string {
 	if (!approved.length) return "DEFAULTS: none";
 	let out = `DEFAULTS (approved by user)\n${approved.map((a) => `  ${a.role}: ${a.spec}  approved ${a.ageDays}d ago${a.reason ? ` — ${a.reason}` : ""}`).join("\n")}`;
+	if (sets?.length) out += `\nMODEL SETS: ${sets.join(", ")}; active: ${activeSet || "none"}. A set/role row replaces that role's base default while its set is active or a launch passes set:. Only the user changes the active set.`;
 	if (drift.length) out += `\nDRIFT (automatic launch blocked):\n  ${drift.join("\n  ")}`;
 	if (upgrades?.length) out += `\nUPGRADES (never automatic):\n  ${upgrades.join("\n  ")}`;
 	if (notices?.length) out += `\nNOTICES (non-blocking):\n  ${notices.join("\n  ")}`;
@@ -1121,7 +1137,12 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 			if (suffix !== undefined && suffix !== p.thinking) throw new DelegateError("INPUT_INVALID", "thinking conflicts with the explicit model suffix", "thinking");
 		}
 		if (tui && p.runtime === "in-process") throw new DelegateError("INPUT_INVALID", `role "${role.name}" runs as a ${tui} tui child in oven; runtime "in-process" does not apply`, "runtime");
-		let approved = !tui && !p.model ? loadDefaults()[role.name] : undefined;
+		if (p.set !== undefined) {
+			if (tui) throw new DelegateError("INPUT_INVALID", `role "${role.name}" runs as a ${tui} tui child, whose model comes from its agent template; set does not apply`, "set");
+			const names = Object.keys(loadModelSets().sets);
+			if (!names.includes(p.set)) throw new DelegateError("INPUT_INVALID", `unknown model set "${p.set}". ${names.length ? `defined: ${names.sort().join(", ")}` : "none is defined; delegate_ctl approve with set= creates one after the user agrees"}`, "set");
+		}
+		let approved = !tui && !p.model ? loadDefaults(p.set)[role.name] : undefined;
 		let live: LiveOR | undefined;
 		if (approved && parseModelSpec(approved.spec).provider === "openrouter") {
 			const lookup = liveDefaultTerms();
@@ -1130,7 +1151,7 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 				if (signal?.aborted) throw new DelegateError("ABORTED", "the delegate call was aborted before the child started; nothing was started");
 				admit();
 				// An approval may have changed while the catalog was loading.
-				approved = loadDefaults()[role.name];
+				approved = loadDefaults(p.set)[role.name];
 			} else live = lookup;
 		}
 		if (approved) {
@@ -1199,7 +1220,7 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 			"Delegate only for context isolation, parallelism, or a model-tier switch — if the brief would be longer than the expected diff, do the work yourself. " +
 			"Start the brief with a short task title on its own line, then objective, ownership, interfaces/constraints, verification, return shape. " +
 			'Fresh children (default unless the role selects fork) get their own system prompt, applicable instruction files and the brief, not your conversation or appended prompt. Explicit context "fork" inherits your conversation, appended prompt and loaded instructions. omitAgentsMd skips startup instruction files only; launch values override role defaults (scout omits), and later reads still discover nested instructions. This option is in-process Pi only; unsupported runtimes reject it. ' +
-			"Runs in the background by default \u2014 the call returns a run id at once and you are woken once, when the child finishes. There are no progress pings by design; waiting is not your work. Do other work, or use delegate_ctl wait with that runId to block without polling when nothing else can proceed, or delegate_ctl status for a single progress read when someone asks. A launch never joins the child; use delegate_ctl wait only when dependent work needs its result. A child re-binds the extensions your session loaded and calls your session's MCP tools, and gets their tools (built-ins, extension tools, mcp__<server>__<tool>, delegate and delegate_ctl), limited to its role's tools list; at the depth limit (" + MAX_DELEGATION_DEPTH + " unless the user changed it) it gets no delegate or delegate_ctl. Model: automatic use of a role's approved default is checked at launch; MODEL_REVIEW_REQUIRED means inspect delegate_ctl models and ask the user before changing or overriding it. If no default is approved, the role's model list or the parent model applies. Starts beyond the user's limit on running children fail with CONCURRENCY_LIMIT: wait for one to finish. Proposing a model that is not the approved default is a conversation with the user, not a tool step: state the offering, price, rating and tradeoff, get their answer, then call delegate; if they want it kept, delegate_ctl action=approve. Use delegate_ctl to list roles, wait, check status, steer, or cancel. " +
+			"Runs in the background by default \u2014 the call returns a run id at once and you are woken once, when the child finishes. There are no progress pings by design; waiting is not your work. Do other work, or use delegate_ctl wait with that runId to block without polling when nothing else can proceed, or delegate_ctl status for a single progress read when someone asks. A launch never joins the child; use delegate_ctl wait only when dependent work needs its result. A child re-binds the extensions your session loaded and calls your session's MCP tools, and gets their tools (built-ins, extension tools, mcp__<server>__<tool>, delegate and delegate_ctl), limited to its role's tools list; at the depth limit (" + MAX_DELEGATION_DEPTH + " unless the user changed it) it gets no delegate or delegate_ctl. Model: automatic use of a role's approved default is checked at launch; MODEL_REVIEW_REQUIRED means inspect delegate_ctl models and ask the user before changing or overriding it. The user's active model set, or the set this call names, replaces the role's base default when it names the role. If no default is approved, the role's model list or the parent model applies. Starts beyond the user's limit on running children fail with CONCURRENCY_LIMIT: wait for one to finish. Proposing a model that is not the approved default is a conversation with the user, not a tool step: state the offering, price, rating and tradeoff, get their answer, then call delegate; if they want it kept, delegate_ctl action=approve. Use delegate_ctl to list roles, wait, check status, steer, or cancel. " +
 			'backend "acp" runs an external ACP agent session instead (agent required, e.g. "pi", "amp", "codex", "claude"): it creates a session and sends task as its first turn, or with sessionId opens that exact native session (an Amp T-ID, say) without owning it and sends task only when given. ' +
 			"An ACP child never receives your conversation (no context), and an opened session keeps its native role and model. Its report carries the agent's native session ID and each turn's request ID and delivery. Close an ACP run with delegate_ctl close when done. " +
 			'backend "process" runs a shell command without an agent or model: command is required; task is an optional title. Returns immediately with runId, PID when spawned, outputFile. Agent-only fields fail validation. No execution deadline unless timeoutMs is supplied. Status/result read output and exit facts; wait joins without cancelling on timeout/abort; cancel stops the owned tree. Processes survive turns and reload; quit/session replacement stops them. Reopen reads records without replay or PID adoption.',
@@ -1209,6 +1230,7 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 			role: Type.Optional(Type.String({ description: 'pi: role name, required (delegate_ctl action=roles lists them). acp: "read-only" (default) or "writer" for a created session; not allowed with sessionId' })),
 			task: Type.Optional(Type.String({ description: "agent brief; required except acp with sessionId. process: optional human title" })),
 			model: Type.Optional(Type.String({ description: "override. pi: provider/id[:thinking]. acp: the agent's own model ID, created sessions only" })),
+			set: Type.Optional(Type.String({ description: "pi only: take this launch's approved model from this named model set instead of the user's active set (delegate_ctl models lists them). A role the set does not name runs on its base default. Not with model" })),
 			thinking: Type.Optional(StringEnum(PI_LAUNCH_THINKING_LEVELS, { description: "In-process Pi only: reasoning effort for this launch, without selecting a different model. Omit to keep the default." })),
 			context: Type.Optional(StringEnum(["fork", "fresh"] as const)),
 			work: Type.Optional(Type.Object({
@@ -1278,7 +1300,7 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 		label: "Delegate control",
 		description:
 			"Before using this tool, read skills/delegation/SKILL.md if you have not read it in this session. models without runId: every offering across all enabled providers, verbatim from the registry (provider/id, reasoning, context, $/M), plus live OpenRouter pricing, tiered rates, expirations and Artificial Analysis indices, your cached ratings, per-role defaults, blocking drift, and optional upgrades. Use for setup or MODEL_REVIEW_REQUIRED; see skills/delegate-model-setup/SKILL.md. models with an ACP runId list that agent's current model and selectable native/fallback IDs with labels and descriptions. One-run status/result show the same catalog compactly. deals: read-only OpenRouter promotion and price/quality shortlist for frontier and light work; does not choose or approve a model. " +
-			"rate: store quality ratings you researched, per exact offering (provider/id), so choices are grounded; stale after 14 days. approve: record a role's default model after the user agreed in conversation. " +
+			"rate: store quality ratings you researched, per exact offering (provider/id), so choices are grounded; stale after 14 days. approve: record a role's default model after the user agreed in conversation; with set, into that named model set, which the user makes active with /delegate set <name>. " +
 			"roles: list roles. status: one run or all \u2014 a nonblocking progress read: status, current tool, tool calls so far, elapsed, remaining time budget. result: current report without waiting. wait: join an existing runId; returns its final report, immediately if finished. If queued messages arrive while waiting it returns early with the child still running — answer them, then wait again to rejoin. If the child stops without reporting completion it returns an error report instead of blocking until the run budget. Cancelling wait only detaches; the child keeps running. An attached waiter receives completion instead of a separate wake-up. steer: queue a correction or resume a finished child in the background, keeping its context; returns immediately. A running child reads a plain steer only at its next turn boundary (status shows `steer pending` until it does); with interrupt: true abort is requested immediately and the message becomes its next prompt after the current turn settles, same run and budget — use that when a child is silent, looping or in a long think. For a running in-process Pi child, passing model queues the message for the next segment: the current segment stays on its model, then the same run resumes automatically on the requested model after a clean checkpoint. It does not interrupt; interrupt cannot be combined with a queued model switch. Use wait to join the resumed work. Saved children are restored on parent reopen without running; steer revives them with their original configuration unless you pass model:, which moves that child to another offering from the next segment on \u2014 propose it in conversation first, including when the saved offering is exhausted or gone. Explicitly stopped children require restart:true and the user's request. cancel: stop the child and prevent automatic revival. " +
 			"dismiss: clear the blocked warning in the Agents widget for a Pi or Oven runId without changing its status or checklist. " +
 			"Process runIds support status/result/wait/cancel, with outputFile, bounded output tail, status, exit code and signal. steer/close/models on a process fail ACTION_UNSUPPORTED. No model lookup is needed for commands. " +
@@ -1290,6 +1312,7 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 		parameters: Type.Object({
 			action: StringEnum(["models", "deals", "rate", "approve", "roles", "status", "result", "wait", "steer", "cancel", "close", "dismiss"] as const),
 			role: Type.Optional(Type.String({ description: "approve: role name" })),
+			set: Type.Optional(Type.String({ description: "approve: save into this named model set (created if new) instead of the role's base default" })),
 			model: Type.Optional(Type.String({ description: "approve: provider/id[:thinking] the user agreed to. steer: run the next segment on this offering instead of the child's saved one; the user chooses it, you never substitute silently" })),
 			runId: Type.Optional(Type.String()),
 			runIds: Type.Optional(Type.Array(Type.String(), { description: "wait: join pi, acp and process runs at once, with mode" })),
@@ -1354,9 +1377,11 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 				const available = availableModels(ctx);
 				if (!available.some(m => m.id === model.id && m.provider === model.provider))
 					return failed(new DelegateError("MODEL_UNAVAILABLE", `${spec} unavailable (not in the catalog or no credentials)`, "model"));
+				if (p.set !== undefined && !MODEL_SET_NAME.test(p.set)) return { content: [{ type: "text", text: "set is a model set name: letters, digits, _ . -" }], isError: true, details: undefined };
 				const entry = { spec, reason: p.message, approvedAt: Date.now(), ...modelTerms(model, live), catalogAtApproval: reviewCatalog(available) };
-				await writeSettings({ defaults: { approved: { [p.role]: entry } } }, SETTINGS_PATH);
-				return { content: [{ type: "text", text: `${p.role} \u2192 ${spec} saved as default (${tildify(SETTINGS_PATH)}). Only call this after the user has agreed in conversation.` }], details: undefined };
+				await writeSettings({ defaults: p.set ? { sets: { [p.set]: { [p.role]: entry } } } : { approved: { [p.role]: entry } } }, SETTINGS_PATH);
+				const where = p.set ? `in model set "${p.set}"${activeModelSet() === p.set ? " (active)" : ` (not active: the user switches with /delegate set ${p.set}, or a launch passes set:)`}` : "as default";
+				return { content: [{ type: "text", text: `${p.role} \u2192 ${spec} saved ${where} (${tildify(SETTINGS_PATH)}). Only call this after the user has agreed in conversation.` }], details: undefined };
 			}
 			if (p.action === "rate") {
 				if (!p.ratings?.length) return { content: [{ type: "text", text: "rate requires ratings: [{model, score, source, note?}]" }], isError: true, details: undefined };
@@ -1493,7 +1518,9 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 						source: r.source,
 					};
 				});
+				const set = activeModelSet();
 				const lines = rows.map((r, i) => `${r.name}  [${r.mode}]  ${approved[roles[i].name] ? "default" : "no default"}: ${r.model}${r.delegates ? (r.writes ? "  [writes; delegates]" : "  [delegates; can write via children]") : ""}  ${r.description}  (${r.source})`);
+				if (set && lines.length) lines.unshift(`active model set: ${set}`);
 				return { content: [{ type: "text", text: lines.join("\n") || "no roles found" }], details: { kind: "roles", rows } };
 			}
 			const owner = requireOwner();
@@ -1633,11 +1660,12 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 	function roleLines(ctx: ExtensionContext): string[] {
 		const roles = sortedRoles(ctx);
 		const approved = loadDefaults();
+		const set = activeModelSet(), inSet = loadModelSets().sets[set] ?? {};
 		const lines = roles.flatMap((r) => {
 			let now: string;
 			try {
 				const resolved: { model: any; pick?: string } = approved[r.name] ? resolveModel(approved[r.name].spec, ctx) : resolveRoleModels(r.models, ctx);
-				now = `${resolved.model ? modelKey(resolved.model) : "no model"}${approved[r.name] ? " (approved default)" : r.models?.length ? resolved.pick ? ` — ${resolved.pick}` : " (role file)" : " (this session's model)"}`;
+				now = `${resolved.model ? modelKey(resolved.model) : "no model"}${approved[r.name] ? inSet[r.name] ? ` (approved, model set ${set})` : " (approved default)" : r.models?.length ? resolved.pick ? ` — ${resolved.pick}` : " (role file)" : " (this session's model)"}`;
 			} catch (error) { now = `unavailable: ${errorMessage(error)}`; }
 			return [`${r.name} — ${r.description}`,
 				`  models: ${r.models?.join(", ") ?? "inherits this session's model"}`,
@@ -1650,7 +1678,7 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 	async function openSettings(ctx: ExtensionContext) {
 		if (ctx.mode !== "tui") {
 			const d = readDelegateSettings(SETTINGS_PATH), t = readTodoSettings(SETTINGS_PATH), r = readRecapSettings(SETTINGS_PATH);
-			ctx.ui.notify(`delegate settings: mode ${d.mode} · max depth ${d.maxDepth} · max running ${d.maxConcurrent || "no limit"} · model picking ${d.modelPicking} · todo reminders ${t.reminders ? "on" : "off"} · recap ${r.enabled ? "on" : "off"} after ${formatRecapThreshold(r.idleThresholdMs)} (${SETTINGS_PATH})`, "info");
+			ctx.ui.notify(`delegate settings: mode ${d.mode} · max depth ${d.maxDepth} · max running ${d.maxConcurrent || "no limit"} · model picking ${d.modelPicking} · model set ${d.modelSet || "none"} · todo reminders ${t.reminders ? "on" : "off"} · recap ${r.enabled ? "on" : "off"} after ${formatRecapThreshold(r.idleThresholdMs)} (${SETTINGS_PATH})`, "info");
 			return;
 		}
 		const [{ delegateRows, recapRows, todoRows }, { SettingsPanel, textPage }] = await Promise.all([
@@ -1662,7 +1690,8 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 		let recapSettings = readRecapSettings(SETTINGS_PATH);
 		await ctx.ui.custom<void>((tui, _theme, _keys, done) => {
 			const rows: SettingsRow[] = [
-				...delegateRows(() => settings, async (change) => { settings = await saveDelegateSettings(change, SETTINGS_PATH); if ("mode" in change) syncMode(ctx); }),
+				...delegateRows(() => settings, async (change) => { settings = await saveDelegateSettings(change, SETTINGS_PATH); if ("mode" in change) syncMode(ctx); },
+					() => Object.keys(loadModelSets().sets).sort()),
 				...todoRows(() => todoSettings, async (change) => { todoSettings = await saveTodoSettings(change, SETTINGS_PATH); }),
 				...recapRows(() => recapSettings, async (change) => { recapSettings = await saveRecapSettings(change, SETTINGS_PATH); }),
 				{ id: "roles", section: "Agents", label: "Roles", value: () => `${loadRoles(ctx.cwd, ctx.isProjectTrusted(), AGENT_DIR).size} roles`,
@@ -1769,11 +1798,12 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 			handler: async (_args, ctx) => { await openHistory(ctx); },
 		});
 		pi.registerCommand("delegate", {
-			description: "<task> (worker, current conversation) · optional fresh|fork, role:<role>, fresh:<role>|fork:<role> · process <command> · settings",
+			description: "<task> (worker, current conversation) · optional fresh|fork, role:<role>, fresh:<role>|fork:<role> · process <command> · set [<model set>|none] · settings",
 			getArgumentCompletions: (prefix) => {
 				const ctx = owner?.binding?.ctx;
 				const roles = ctx ? sortedRoles(ctx) : [];
 				const items = [{ value: "settings", label: "settings", description: "Every pi-delegate setting, below the prompt" },
+					...["none", ...Object.keys(loadModelSets().sets).sort()].map((name) => ({ value: `set ${name}`, label: `set ${name}`, description: name === "none" ? "Model sets off: each role's base approved default" : "Make this model set the active one" })),
 					{ value: "fresh ", label: "fresh", description: "Optional: start without the main conversation" },
 					{ value: "fork ", label: "fork", description: "Optional: inherit the main conversation (default)" },
 					{ value: "process ", label: "process", description: "Run a shell command owned by the main agent" },
@@ -1785,6 +1815,17 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 				const text = args.trim();
 				try {
 					if (!text || text === "settings") { await openSettings(ctx); return; }
+					const set = /^set(?:\s+(\S+))?$/.exec(text);
+					if (set) {
+						const { sets } = loadModelSets(), names = Object.keys(sets).sort();
+						const listed = names.length ? names.map((name) => `${name} (${Object.entries(sets[name]).map(([role, entry]) => `${role} \u2192 ${entry.spec}`).join(", ")})`).join("; ") : "none defined: ask for a model to be approved into a named set";
+						if (set[1] === undefined) { ctx.ui.notify(`active model set: ${activeModelSet() || "none"}. Sets: ${listed}`, "info"); return; }
+						const name = set[1] === "none" ? "" : set[1];
+						if (name && !sets[name]) throw new Error(`unknown model set "${name}". Sets: ${listed}`);
+						await saveDelegateSettings({ modelSet: name }, SETTINGS_PATH);
+						ctx.ui.notify(name ? `model set ${name} is active: ${Object.entries(sets[name]).map(([role, entry]) => `${role} \u2192 ${entry.spec}`).join(", ")}. Other roles keep their base default.` : "model sets off: each role runs on its base approved default", "info");
+						return;
+					}
 					// `root` remains a compatibility alias; every command launch belongs to this main session.
 					let task = text.startsWith("root ") ? text.slice(5).trim() : text;
 					let role = "worker", context = "fork";

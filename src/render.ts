@@ -436,6 +436,9 @@ export interface ModelsDetails {
 		upgrades?: string[];
 		notices?: string[];
 		newModelIds?: Record<string, string[]>;
+		/** Defined model set names and the active one ("" is none); a set's rows in `approved` read `set/role`. */
+		sets?: string[];
+		activeSet?: string;
 	};
 	ratings: string;
 	openrouter: { summary: string; error: boolean };

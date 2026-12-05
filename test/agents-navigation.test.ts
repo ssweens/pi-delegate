@@ -121,7 +121,7 @@ test("the settings panel opens a row's choices in place and saves the chosen one
 	let settings: DelegateSettings = { ...DEFAULT_DELEGATE_SETTINGS };
 	const saved: Partial<DelegateSettings>[] = [];
 	let closed = false;
-	const panel = new SettingsPanel("Delegate settings", delegateRows(() => settings, async (change) => { saved.push(change); settings = { ...settings, ...change }; }), () => {}, () => { closed = true; });
+	const panel = new SettingsPanel("Delegate settings", delegateRows(() => settings, async (change) => { saved.push(change); settings = { ...settings, ...change }; }, () => []), () => {}, () => { closed = true; });
 	const first = plain(panel.render(120));
 	assert.match(first, /Mode\s+Opportunistic ›/);
 	assert.match(first, /How the main session uses children/, "the selected row's help is under the list, as in Pi's /settings");

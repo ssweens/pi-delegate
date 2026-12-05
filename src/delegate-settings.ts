@@ -28,9 +28,14 @@ export interface DelegateSettings {
 	/** Unsettled runs of both backends, across the whole delegation tree. 0 is no limit. */
 	maxConcurrent: number;
 	modelPicking: ModelPicking;
+	/** The active model set (`defaults.sets` in settings-file.ts): its approvals overlay the base defaults. "" is none. */
+	modelSet: string;
 }
 
-export const DEFAULT_DELEGATE_SETTINGS: DelegateSettings = { mode: "opportunistic", maxDepth: 3, maxConcurrent: 16, modelPicking: "scoped" };
+/** A model set's name, as `delegate_ctl approve set=` saves it and `delegate set=` selects it. */
+export const MODEL_SET_NAME = /^[\w.-]+$/;
+
+export const DEFAULT_DELEGATE_SETTINGS: DelegateSettings = { mode: "opportunistic", maxDepth: 3, maxConcurrent: 16, modelPicking: "scoped", modelSet: "" };
 export const MAX_DEPTH_RANGE = { min: 1, max: 8 } as const;
 export const MAX_CONCURRENT_RANGE = { min: 0, max: 64 } as const;
 
@@ -46,6 +51,7 @@ export function normalizeDelegateSettings(value: unknown): DelegateSettings {
 		maxDepth: int(raw.maxDepth, MAX_DEPTH_RANGE, d.maxDepth),
 		maxConcurrent: int(raw.maxConcurrent, MAX_CONCURRENT_RANGE, d.maxConcurrent),
 		modelPicking: MODEL_PICKING.includes(raw.modelPicking as ModelPicking) ? raw.modelPicking as ModelPicking : d.modelPicking,
+		modelSet: typeof raw.modelSet === "string" && MODEL_SET_NAME.test(raw.modelSet) ? raw.modelSet : d.modelSet,
 	};
 }
 
