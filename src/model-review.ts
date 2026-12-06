@@ -6,6 +6,8 @@ type Rates = NonNullable<ApprovedDefault["cost"]>;
 interface Offering { provider: string; id: string; cost?: Rates; type?: string; }
 export interface CatalogReview { byId: ReadonlyMap<string, any>; error?: string }
 const NEW_MODELS_FOR_REVIEW = 5;
+/** Catalog growth alone doesn't re-gate a role reviewed within this window; upgrades and price rises still do. */
+const GROWTH_QUIET_DAYS = 7;
 const usableForReview = (m: Offering) => m.type !== "classifier" && !m.id.endsWith(":batch");
 
 /** Save the catalog the user reviewed for this role. IDs remain provider-qualified for exact upgrades. */
@@ -101,7 +103,9 @@ export function reviewDefault(approval: ApprovedDefault, available: readonly Off
 	const added = approval.catalogAtApproval ? newModelIds(available, known) : [];
 	if (added.length >= NEW_MODELS_FOR_REVIEW) {
 		const shown = added.slice(0, 8).join(", ");
-		blockers.push(`${added.length} new models since this role's last review: ${shown}${added.length > 8 ? ", … (full list in models details.defaults.newModelIds)" : ""}`);
+		const growth = `${added.length} new models since this role's last review: ${shown}${added.length > 8 ? ", … (full list in models details.defaults.newModelIds)" : ""}`;
+		if (age >= GROWTH_QUIET_DAYS) blockers.push(growth);
+		else notices.push(`${growth}; reviewed ${age}d ago, so this blocks only after ${GROWTH_QUIET_DAYS}d. Propose one only if it clearly fits the role better`);
 	}
 	if (!offering) notices.push(`${key} unavailable (not in the catalog or no credentials)`);
 	if (ref.provider === "openrouter") {

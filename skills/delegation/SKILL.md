@@ -209,6 +209,6 @@ Treat the report as a claim. Read the diff (`changed:` in the result), rerun the
 
 ## Model defaults
 
-`delegate` checks an approved Pi default before launching. If it returns `MODEL_REVIEW_REQUIRED`, nothing started. Read [`delegate-model-setup`](../delegate-model-setup/SKILL.md) and ask the user before overriding the default. A new same-tier candidate, five new model IDs, or a material price increase requires review, not an automatic switch. ACP and process model behavior is unchanged.
+`delegate` checks an approved Pi default before launching. If it returns `MODEL_REVIEW_REQUIRED`, nothing started. Read [`delegate-model-setup`](../delegate-model-setup/SKILL.md) and ask the user before overriding the default. A new same-tier candidate, five new model IDs (only once the role's approval is at least 7 days old), or a material price increase requires review, not an automatic switch. ACP and process model behavior is unchanged.
 
 The user may keep named model sets, such as one per provider: a set's approvals replace the base defaults for the roles it names while it is active. The user alone switches the active set (`/delegate set <name>`); never ask them to switch it for your convenience. Pass `set: "<name>"` on a launch only when the user asked for that set or the task needs it, for example an oracle from another model family than yours. `set` and `model` together fail. `delegate_ctl models` lists the sets and the active one.

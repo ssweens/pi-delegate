@@ -25,14 +25,19 @@ test("a new same-provider/family/tier version blocks; keeping the current defaul
 	assert.equal(reviewDefault(approval, candidates.filter(m => m.id !== "agent-1.10-mini"), undefined, now).upgrade, undefined);
 });
 
-test("five newly usable model IDs force review; duplicate routes, classifiers, and batch models do not inflate the count", () => {
+test("five newly usable model IDs force review a week after approval; duplicate routes, classifiers, and batch models do not inflate the count", () => {
 	const current = { provider: "fixture", id: "approved", cost: { input: 1, output: 2 } };
-	const approval = { spec: "fixture/approved", approvedAt: now, catalogAtApproval: ["fixture/approved", "another/known"] };
+	const approval = { spec: "fixture/approved", approvedAt: now - 7 * 86400_000, catalogAtApproval: ["fixture/approved", "another/known"] };
 	const unrelated = Array.from({ length: 5 }, (_, i) => ({ ...current, id: `unrelated-${i}` }));
 	const available = [current, { provider: "fixture", id: "known" }, { provider: "another", id: "unrelated-0" },
 		{ provider: "fixture", id: "classifier", type: "classifier" }, { provider: "fixture", id: "scheduled:batch" }, ...unrelated.slice(0, 4)];
 	assert.deepEqual(reviewDefault(approval, available, undefined, now).blockers, []);
 	assert.match(reviewDefault(approval, [...available, unrelated[4]!], undefined, now).blockers[0], /5 new models since this role's last review/);
+	const recent = reviewDefault({ ...approval, approvedAt: now - 6 * 86400_000 }, [...available, unrelated[4]!], undefined, now);
+	assert.deepEqual(recent.blockers, [], "catalog growth within a week of review is not re-gated");
+	assert.match(recent.notices[0], /5 new models.*reviewed 6d ago/);
+	const upgrade = reviewDefault({ ...approval, spec: "fixture/agent-1", approvedAt: now }, [{ ...current, id: "agent-1" }, { ...current, id: "agent-2" }], undefined, now);
+	assert.match(upgrade.blockers[0], /new upgrade candidate: fixture\/agent-2/, "a direct upgrade still blocks within the week");
 });
 
 test("OpenRouter price verification ignores window transitions, rejects material increases and never treats failed data as current", () => {
