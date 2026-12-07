@@ -26,6 +26,31 @@ test("finished watchers leave the list, including ones saved before they were re
 	assert.deepEqual(s.state.jobs, [], "a watcher whose process ended is removed");
 });
 
+test("a one-time job leaves the list once it has run or its time has passed", () => {
+	const s = new Scheduler();
+	s.apply({ action: "set", id: "ran", schedule: "+1s", prompt: "c" }, 0, "agent");
+	s.apply({ action: "set", id: "later", schedule: "+1h", prompt: "c" }, 0, "agent");
+	s.tick(2000);
+	assert.equal(s.admit(2000)?.id, "ran");
+	s.settle(3000, false);
+	assert.deepEqual(s.state.jobs.map(job => job.id), ["later"], "a one-time job is removed after its run");
+
+	s.apply({ action: "pause", id: "later" }, 3000);
+	s.apply({ action: "resume", id: "later" }, 2 * 3_600_000);
+	assert.deepEqual(s.state.jobs, [], "a one-time job whose time passed while paused is removed on resume");
+
+	const once = (id: string, extra: object) => ({ id, prompt: "c", timing: { kind: "once", at: 1000 }, nextAt: null, enabled: true, phase: { kind: "idle" }, ...extra });
+	const restored = new Scheduler();
+	restored.restore({ version: 1, paused: false, jobs: [
+		once("old-ran", { lastRun: { startedAt: 1000, endedAt: 2000, aborted: false } }),
+		once("old-queued", { phase: { kind: "pending", since: 1000 } }),
+		once("old-uncertain", { phase: { kind: "uncertain", startedAt: 1000, reason: "r" } }),
+		once("future", { timing: { kind: "once", at: 9e12 }, nextAt: 9e12 }),
+		{ id: "repeat", prompt: "c", timing: { kind: "interval", milliseconds: 60_000 }, nextAt: null, enabled: false, phase: { kind: "idle" } },
+	] });
+	assert.deepEqual(restored.state.jobs.map(job => job.id), ["old-queued", "old-uncertain", "future", "repeat"], "only finished one-time jobs are dropped");
+});
+
 test("every job pauses at its run limit; resume grants a fresh allowance", () => {
 	const s = new Scheduler();
 	s.apply({ action: "set", id: "job", schedule: "1s", prompt: "Do work" }, 0);

@@ -59,6 +59,8 @@ const isEditor = (c: Component | null): c is EditorLike =>
  */
 export class AgentsPanel implements Component, Focusable {
 	focused = false;
+	/** The active model set (`delegate.modelSet`), named in the header while one is on; "" when none. */
+	modelSet = "";
 	private selectedId?: string;
 	private settledBefore = 0;
 	private offset = 0;
@@ -197,9 +199,12 @@ export class AgentsPanel implements Component, Focusable {
 		const joined = rows.some((v) => v.joinedWaiters);
 		const active = rows.filter((v) => !v.settled).length, done = rows.length - active;
 		const counts = [active ? `${active} active` : "", done ? `${done} done` : ""].filter(Boolean).join(" · ");
-		const header = this.theme.bold(this.theme.fg("accent", "Agents")) + this.theme.fg("muted", ` · ${counts}${range}`)
+		const title = this.theme.bold(this.theme.fg("accent", "Agents"));
+		// The set's name is the value to notice: plain accent, beside the muted label, under the bold title.
+		const set = this.modelSet ? this.theme.fg("muted", " · set: ") + this.theme.fg("accent", this.modelSet) : "";
+		const header = title + set + this.theme.fg("muted", ` · ${counts}${range}`)
 			+ (joined ? this.theme.fg("warning", " · parent blocked in wait") : "");
-		const compactHeader = this.theme.bold(this.theme.fg("accent", "Agents")) + this.theme.fg("muted", ` · ${active}/${rows.length}`);
+		const compactHeader = title + set + this.theme.fg("muted", ` · ${active}/${rows.length}`);
 		return { header: compact ? compactHeader : header, activeBody, finishedBody, active };
 	}
 

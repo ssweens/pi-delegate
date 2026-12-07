@@ -179,6 +179,7 @@ export class ActivityCoordinator {
 	private pinActions?: ActivityPinActions;
 	private selectedPinId?: string;
 	private pinNotice = "";
+	private modelSet = "";
 	private momRowsFactory?: MomRowsFactory;
 	private spinner?: ReturnType<typeof setInterval>;
 
@@ -196,6 +197,7 @@ export class ActivityCoordinator {
 			this.panel?.dispose();
 			this.widget = new ActivityWidget(this);
 			this.panel = new AgentsPanel(this.live!, theme, tui, id => this.openChild!(id), this.widget);
+			this.panel.modelSet = this.modelSet;
 			this.panel.hideSettledBefore(this.settledBefore);
 			this.widget.attach(this.panel);
 			return this.widget;
@@ -219,6 +221,14 @@ export class ActivityCoordinator {
 	}
 
 	setPinActions(actions: ActivityPinActions): void { this.pinActions = actions; }
+
+	/** The active model set, shown in the Agents header; "" when none is on. */
+	setModelSet(name: string): void {
+		if (name === this.modelSet) return;
+		this.modelSet = name;
+		if (this.panel) this.panel.modelSet = name;
+		this.tui?.requestRender();
+	}
 
 	setRecap(recap: string | undefined): void {
 		this.recap = recap;

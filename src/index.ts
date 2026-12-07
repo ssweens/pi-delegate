@@ -1660,6 +1660,7 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 		}
 	}
 	let navigationOpen = false;
+	const showModelSet = () => activity?.setModelSet(activeModelSet());
 	const childDrafts = new Map<string, string>();
 	/** The roles page: what a delegate call without model: would run on now, and where each role comes from. */
 	function roleLines(ctx: ExtensionContext): string[] {
@@ -1695,7 +1696,7 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 		let recapSettings = readRecapSettings(SETTINGS_PATH);
 		await ctx.ui.custom<void>((tui, _theme, _keys, done) => {
 			const rows: SettingsRow[] = [
-				...delegateRows(() => settings, async (change) => { settings = await saveDelegateSettings(change, SETTINGS_PATH); if ("mode" in change) syncMode(ctx); },
+				...delegateRows(() => settings, async (change) => { settings = await saveDelegateSettings(change, SETTINGS_PATH); if ("mode" in change) syncMode(ctx); if ("modelSet" in change) showModelSet(); },
 					() => Object.keys(loadModelSets().sets).sort()),
 				...todoRows(() => todoSettings, async (change) => { todoSettings = await saveTodoSettings(change, SETTINGS_PATH); }),
 				...recapRows(() => recapSettings, async (change) => { recapSettings = await saveRecapSettings(change, SETTINGS_PATH); }),
@@ -1712,6 +1713,7 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 						todoSettings = await saveTodoSettings({ ...DEFAULT_TODO_SETTINGS }, SETTINGS_PATH);
 						recapSettings = await saveRecapSettings({ ...DEFAULT_RECAP_SETTINGS }, SETTINGS_PATH);
 						syncMode(ctx);
+						showModelSet();
 					} },
 			];
 			return new SettingsPanel("Delegate settings", rows, () => tui.requestRender(), () => done(), Math.max(6, Math.min(16, tui.terminal.rows - 10)));
@@ -1755,7 +1757,10 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 		if (!nesting) syncMode(ctx);
 		if (ctx.mode !== "tui") return;
 		activity?.install(ctx, liveSource, (id) => openChild(ctx, id));
+		showModelSet();
 	});
+	// The settings file is shared and large: read the active set once per turn (another session may change it), not per frame.
+	pi.on("agent_start", () => showModelSet());
 	pi.registerTool(controlTool);
 	// A delegating child has no UI: its commands and shortcut stay the root parent's.
 	if (!nesting) {
@@ -1828,6 +1833,7 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 						const name = set[1] === "none" ? "" : set[1];
 						if (name && !sets[name]) throw new Error(`unknown model set "${name}". Sets: ${listed}`);
 						await saveDelegateSettings({ modelSet: name }, SETTINGS_PATH);
+						showModelSet();
 						ctx.ui.notify(name ? `model set ${name} is active: ${Object.entries(sets[name]).map(([role, entry]) => `${role} \u2192 ${entry.spec}`).join(", ")}. Other roles keep their base default.` : "model sets off: each role runs on its base approved default", "info");
 						return;
 					}

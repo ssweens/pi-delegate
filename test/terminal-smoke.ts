@@ -164,6 +164,28 @@ async function checkPinboard(mode: string) {
 /** Housekeeping notes the model received in one request, outside the system prompt. */
 const housekeeping = (request: any) => request.messages.filter((message: any) => message.role !== "system" && textOf(message.content).includes("[pi-delegate housekeeping"));
 
+async function checkModelSet(mode: string) {
+	const settingsPath = join(box.agentDir, "pi-delegate.json");
+	const previous = existsSync(settingsPath) ? readFileSync(settingsPath, "utf8") : undefined;
+	writeFileSync(settingsPath, JSON.stringify({ ...JSON.parse(previous ?? "{}"), delegate: { modelSet: "claude" } }));
+	const gate = deferred();
+	try {
+		// The active set is read at the next turn; a prompt starts one.
+		api.script("Model set turn", { text: "SET-ACK" });
+		await command("Model set turn"); await expect(/SET-ACK/);
+		api.script("Model set scout", { text: "SET-SCOUT-OK", gate });
+		await command("/fixture-spawn Model set scout");
+		await expect(/Agents · set: claude · 1 active/);
+		save(`${mode}-model-set`);
+		text("\x1b[107;6u"); await expect(/Agents · set: claude · 1\/1/);
+		save(`${mode}-model-set-compact`);
+		text("\x1b[107;6u");
+	} finally {
+		gate.resolve();
+		if (previous === undefined) rmSync(settingsPath); else writeFileSync(settingsPath, previous);
+	}
+}
+
 async function checkActiveFirst(mode: string) {
 	for (let i = 1; i <= 5; i++) {
 		const task = `Finished scout ${i}`;
@@ -231,6 +253,7 @@ try {
 			else if (focusedSmoke === "active-first") await checkActiveFirst(mode);
 			else if (focusedSmoke === "blocked-warning") await checkBlockedWarning(mode);
 			else if (focusedSmoke === "pinboard") await checkPinboard(mode);
+			else if (focusedSmoke === "model-set") await checkModelSet(mode);
 			else throw new Error(`Unknown focused smoke: ${focusedSmoke}`);
 			tmux("kill-session", "-t", "pi"); continue;
 		}

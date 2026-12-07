@@ -120,6 +120,29 @@ test("compact mode keeps every Activity section represented in one shared box", 
 	coordinator.dispose();
 });
 
+test("the Agents header names the active model set, styled apart, only while one is on", () => {
+	let factory: any;
+	const theme = { fg: (color: string, text: string) => `<${color}>${text}</>`, bold: (text: string) => `<b>${text}</b>`, strikethrough: (text: string) => text } as any;
+	const tui = { terminal: { columns: 100, rows: 30 }, requestRender: () => {}, getClearOnShrink: () => false, setClearOnShrink: () => {},
+		addInputListener: () => () => {}, hasOverlay: () => false } as any;
+	const context = { mode: "tui", ui: { setWidget: (key: string, value: unknown) => { if (key === "pi-delegate.activity" && typeof value === "function") factory = value; } } } as any;
+	const run = { id: "a", status: "running", settled: false, task: "Review", role: "scout", model: "m", durationMs: 1, toolCalls: [], depth: 1 };
+	const live = { all: () => [run, { ...run, id: "b" }], processes: () => [], activity: () => ({ messages: [], activeTools: new Map() }), subscribe: () => () => {}, steer: async () => {}, cancel: async () => {} } as any;
+	const coordinator = new ActivityCoordinator();
+	coordinator.install(context, live, async () => {});
+	coordinator.setModelSet("claude");
+	const widget = factory(tui, theme);
+	const header = () => widget.render(100).find((line: string) => line.includes("Agents"))!;
+	assert.match(header(), /<b><accent>Agents<\/><\/b><muted> · set: <\/><accent>claude<\/><muted> · 2 active<\/>/);
+	coordinator.setCompact(true);
+	assert.match(header(), /<b><accent>Agents<\/><\/b><muted> · set: <\/><accent>claude<\/><muted> · 2\/2<\/>/);
+	coordinator.setCompact(false);
+	coordinator.setModelSet("");
+	assert.doesNotMatch(header(), /set:/);
+	assert.match(header(), /Agents<\/><\/b><muted> · 2 active/);
+	coordinator.dispose();
+});
+
 test("Scheduled and Pins rows fit inside the widget frame instead of wrapping", () => {
 	let factory: any;
 	const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text, strikethrough: (text: string) => text } as any;

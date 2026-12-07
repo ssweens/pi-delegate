@@ -132,9 +132,10 @@ export class Scheduler {
     if (value.jobs.filter((job) => job.phase.kind === "active").length > 1) throw new Error("Multiple active jobs in snapshot");
     for (const job of value.jobs) if (job.timing.kind === "cron") cron(job.timing);
     this.state = structuredClone(value);
-    // Finished watchers saved before they were removed on finishing: a reported one whose run settled, or one
-    // marked `retired` when its process ended.
+    // Finished jobs saved before they were removed on finishing: a reported watcher whose run settled, one marked
+    // `retired` when its process ended, and a one-time job that ran or whose time passed.
     this.state.jobs = this.state.jobs.filter((job) => !(job.timing.kind === "watch" && ("retired" in job || (job.report !== undefined && job.phase.kind === "idle" && job.lastRun))));
+    this.prune();
     for (const job of this.state.jobs) {
       if (job.phase.kind === "active") job.phase = { kind: "uncertain", startedAt: job.phase.startedAt, reason: "Recovered active run; effects may already have occurred. Use run to acknowledge rerun risk." };
     }
@@ -146,7 +147,7 @@ export class Scheduler {
     if ((action === "pause" || action === "resume") && id === undefined) {
       this.state.paused = action === "pause";
       // Runs that came due while all scheduling was paused are skipped: each job goes on at its next one.
-      if (action === "resume") for (const job of this.state.jobs) if (job.enabled) this.advance(job, now);
+      if (action === "resume") { for (const job of this.state.jobs) if (job.enabled) this.advance(job, now); this.prune(); }
       return;
     }
     if (!id || !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/.test(id)) throw new Error("A stable ID of 1-64 letters, digits, dots, underscores, or hyphens is required");
@@ -181,12 +182,19 @@ export class Scheduler {
         this.advance(job, now);
         // Resuming a job stopped by its limit grants a fresh allowance.
         if ((job.runs ?? 0) >= runLimit(job)) job.runs = 0;
+        // A one-time job whose time passed while it was paused can no longer run.
+        this.prune();
         break;
       case "run":
         if (exhausted(job)) throw new Error(exhaustedMessage(id));
         if (job.phase.kind === "idle" || job.phase.kind === "uncertain") job.phase = { kind: "pending", since: now };
         break;
     }
+  }
+
+  /** One-time jobs that will never run again: idle with no next run. A run in flight, queued or uncertain stays. */
+  private prune(): void {
+    this.state.jobs = this.state.jobs.filter((job) => !(job.timing.kind === "once" && job.nextAt === null && job.phase.kind === "idle"));
   }
 
   private advance(job: Job, now: number): boolean {
@@ -230,18 +238,18 @@ export class Scheduler {
 
   /**
    * The active run ended. Aborted: a repeating job is paused, since the user stopped it; the others go on. A watcher
-   * has posted its one report and is removed. Returns the job it paused.
+   * has posted its one report and a one-time job has had its run: both are removed. Returns the job it paused.
    */
   settle(now: number, aborted: boolean): Job | undefined {
     let stopped: Job | undefined;
     for (let i = this.state.jobs.length - 1; i >= 0; i--) {
       const job = this.state.jobs[i]!;
       if (job.phase.kind !== "active") continue;
-      if (job.timing.kind === "watch") { this.state.jobs.splice(i, 1); continue; }
+      if (job.timing.kind === "watch" || job.timing.kind === "once") { this.state.jobs.splice(i, 1); continue; }
       this.advance(job, now);
       job.lastRun = { startedAt: job.phase.startedAt, endedAt: now, aborted };
       job.phase = { kind: "idle" };
-      if (aborted && job.timing.kind !== "once" && job.enabled) {
+      if (aborted && job.enabled) {
         job.enabled = false;
         job.stopped = true;
         stopped = job;
