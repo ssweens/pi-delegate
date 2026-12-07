@@ -45,7 +45,7 @@ const ACTIVITY_VIEWS = ["All", "Pins", "Agents", "Processes", "Todos", "Path", "
 type ActivityView = typeof ACTIVITY_VIEWS[number];
 
 function jobState(job: Job): string {
-  if (job.timing.kind === "watch") return job.retired !== undefined ? "stopped, its process ended" : job.report === undefined ? "watching" : job.phase.kind === "idle" ? "reported" : "reporting";
+  if (job.timing.kind === "watch") return job.report === undefined ? "watching" : "reporting";
   if (exhausted(job)) return `ended after ${HARD_MAX_RUNS} runs`;
   if (!job.enabled) return (job.runs ?? 0) >= runLimit(job) ? "paused at its run limit" : job.stopped ? "paused after you stopped its run" : "paused";
   if (job.phase.kind === "pending") return "waiting for idle";
@@ -80,7 +80,7 @@ function renderSpurSectionLines(jobs: Job[], theme: Theme, width: number, compac
     const p = (j.prompt || '').slice(0, 30);
     const paused = j.enabled === false ? ' (paused)' : '';
     const line = `  ${j.id}: ${sched} ${cd} [${phase}]${paused} ${p}`;
-    lines.push(truncateToWidth(line, width - 2));
+    lines.push(truncateToWidth(line, Math.max(1, width - 4), "…"));
   }
   return [heading, ...lines];
 }
@@ -460,7 +460,7 @@ export class ActivityCoordinator {
 		const inner = Math.max(1, outer - 4);
 		const sections: string[][] = [];
 		const mom = this.mom?.();
-		sections.push(this.pinLines(theme, inner + 4, false, this.compact));
+		sections.push(this.pinLines(theme, inner, false, this.compact));
 		if (this.panel) sections.push(...this.panel.renderSections(inner + 4, this.compact));
 		if (this.todos) sections.push(renderTodoSectionLines(this.todos, theme, inner + 4, this.compact));
 		this.spin(Boolean(mom?.trail && spinning(mom.status)));

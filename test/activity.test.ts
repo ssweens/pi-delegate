@@ -120,6 +120,33 @@ test("compact mode keeps every Activity section represented in one shared box", 
 	coordinator.dispose();
 });
 
+test("Scheduled and Pins rows fit inside the widget frame instead of wrapping", () => {
+	let factory: any;
+	const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text, strikethrough: (text: string) => text } as any;
+	const tui = { terminal: { columns: 110, rows: 30 }, requestRender: () => {}, getClearOnShrink: () => false, setClearOnShrink: () => {},
+		addInputListener: () => () => {}, hasOverlay: () => false } as any;
+	const context = { mode: "tui", ui: { setWidget: (key: string, value: unknown) => { if (key === "pi-delegate.activity" && typeof value === "function") factory = value; } } } as any;
+	const live = { all: () => [], processes: () => [], activity: () => ({ messages: [], activeTools: new Map() }), subscribe: () => () => {}, steer: async () => {}, cancel: async () => {} } as any;
+	const coordinator = new ActivityCoordinator();
+	coordinator.install(context, live, async () => {});
+	const job = { id: "job_b827d4baf5f4", prompt: "First live run EXA-1 on example-app: when it ends", timing: { kind: "watch", target: "process-95e2a1c5-19e7-47bc-9fbc-3998bb1c1306", until: "match", pattern: ".*run ended.*", deadline: Date.now() + 60_000, intervalSeconds: 10 }, nextAt: null, enabled: true, phase: { kind: "idle" } };
+	coordinator.setSpur({ version: 1, paused: false, jobs: [job as any] });
+	const widget = factory(tui, theme);
+	for (const width of [60, 110]) {
+		const lines: string[] = widget.render(width);
+		assert.ok(lines.every(line => visibleWidth(line) <= width), `line exceeds width ${width}`);
+		assert.equal(lines.length, 4, `frame, heading, one job row, legend at width ${width}: ${lines.join("\n")}`);
+		assert.match(lines[2]!, /job_b827d4baf5f4.*…/, "the job row is truncated, not wrapped");
+		assert.ok(lines[2]!.endsWith("│"));
+	}
+	coordinator.setSpur({ version: 1, paused: false, jobs: [] });
+	coordinator.setPins([{ id: "pin-1", kind: "question", title: `Which ${"long ".repeat(30)}artifact?`, status: "open", createdAt: 1, updatedAt: 1 }]);
+	const pinned: string[] = widget.render(60);
+	assert.ok(pinned.every(line => visibleWidth(line) <= 60));
+	assert.ok(pinned.filter(line => line.startsWith("│")).every(line => line.endsWith("│")), "pin rows wrap inside the frame");
+	coordinator.dispose();
+});
+
 test("Path's spinner repaints on its own clock while it works, and the clock stops when Path is idle", async () => {
 	const { glance } = await import("../src/trail/projection.ts");
 	const theme = { fg: (_c: string, t: string) => t, bold: (t: string) => t, bg: (_c: string, t: string) => t } as any;

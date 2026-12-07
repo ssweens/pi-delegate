@@ -9,6 +9,23 @@ import { pollFile } from "../src/spur/watch.ts";
 import { ProcessBackend } from "../src/process-backend.ts";
 import { Scheduler, DEFAULT_MAX_RUNS, HARD_MAX_RUNS, exhausted } from "../src/spur/scheduler.ts";
 
+test("finished watchers leave the list, including ones saved before they were removed", () => {
+	const watchJob = (id: string, extra: object) => ({ id, prompt: "watch", timing: { kind: "watch", target: "out.log", file: "/tmp/out.log", until: "exists", from: "now", idleSeconds: 60, deadline: 10_000, intervalSeconds: 10 }, nextAt: null, enabled: true, phase: { kind: "idle" }, ...extra });
+	const s = new Scheduler();
+	s.restore({ version: 1, paused: false, jobs: [
+		watchJob("reported", { report: "done", lastRun: { startedAt: 1, endedAt: 2, aborted: false } }),
+		watchJob("retired", { retired: "its process ended (cancelled, exit 0)" }),
+		watchJob("queued", { report: "done", phase: { kind: "pending", since: 3 } }),
+		watchJob("watching", {}),
+	] });
+	assert.deepEqual(s.state.jobs.map(job => job.id), ["queued", "watching"], "a report still waiting to be posted stays");
+	assert.equal(s.admit(4)?.id, "queued");
+	s.settle(5, false);
+	assert.deepEqual(s.state.jobs.map(job => job.id), ["watching"], "posting its report removes the watcher");
+	assert.equal(s.retire("watching"), true);
+	assert.deepEqual(s.state.jobs, [], "a watcher whose process ended is removed");
+});
+
 test("every job pauses at its run limit; resume grants a fresh allowance", () => {
 	const s = new Scheduler();
 	s.apply({ action: "set", id: "job", schedule: "1s", prompt: "Do work" }, 0);
@@ -258,8 +275,8 @@ test("watch: one report when a line matches, a file that comes later, and a watc
 		appendFileSync(join(dir, "out.log"), "listening on 9090\n");
 		await new Promise((resolve) => setTimeout(resolve, 1500));
 		assert.equal(sent.length, 1, "a watcher reports once");
-		assert.match(await call("watch", { action: "list" }), new RegExp(`${id} watch: .* · reported · server up`));
-		assert.match(await call("watch", { action: "cancel", id }), new RegExp(`^cancelled ${id}\\n`));
+		assert.doesNotMatch(await call("watch", { action: "list" }), new RegExp(id), "a watcher leaves the list once its report is posted");
+		await assert.rejects(call("watch", { action: "cancel", id }), new RegExp(`no job ${id}`));
 		// A file another tool is yet to write.
 		assert.match(await call("watch", { target: "report.json", until: "exists", intervalSeconds: 1 }), /report\.json is not there yet: the watch waits for it\./);
 		await new Promise((resolve) => setTimeout(resolve, 400));
@@ -313,7 +330,8 @@ test("watch on a process run: a line it prints reports once; one that ends witho
 		const build = await backend.start({ backend: "process", command: "echo compiling; sleep 1; exit 3", cwd: dir });
 		const watching = await call("watch", { target: build.id, until: "match", pattern: "^DONE", intervalSeconds: 1 });
 		const id = /as (job_[0-9a-f]{12})\./.exec(watching)![1]!;
-		await settle(async () => new RegExp(`${id} watch: .* · stopped: its process ended \\(error, exit 3\\)`).test(await call("watch", { action: "list" })), "the watcher to stop with its process");
+		assert.match(await call("watch", { action: "list" }), new RegExp(`${id} watch: .* · watching`));
+		await settle(async () => !(await call("watch", { action: "list" })).includes(id), "the watcher to leave the list with its process");
 		await new Promise((resolve) => setTimeout(resolve, 1200));
 		assert.equal(sent.length, 1, "no message of its own: the completion notice says how it ended");
 

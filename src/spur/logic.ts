@@ -95,8 +95,10 @@ export function installSpur(pi: ExtensionAPI, activity: ActivityCoordinator): vo
   /** Look at the files of the watchers that are due; true when one of them reported or ended. */
   const watch = (now: number): boolean => {
     let changed = false;
-    for (const job of scheduler.state.jobs) {
-      if (job.timing.kind !== "watch" || job.report !== undefined || job.retired !== undefined) { looks.delete(job.id); continue; }
+    // Backwards: a watcher whose process ended is removed from the list during the pass.
+    for (let i = scheduler.state.jobs.length - 1; i >= 0; i--) {
+      const job = scheduler.state.jobs[i]!;
+      if (job.timing.kind !== "watch" || job.report !== undefined) { looks.delete(job.id); continue; }
       const look = looks.get(job.id) ?? { nextAt: 0 };
       if (now < look.nextAt) continue;
       // Its process ended before the condition held: Pi's completion notice says how, with the output's end, so the
@@ -108,7 +110,7 @@ export function installSpur(pi: ExtensionAPI, activity: ActivityCoordinator): vo
         try { for (let i = 0; i < 64; i++) { last = pollFile(job.timing, job.prompt, state, now, true); if ("report" in last || last.next.offset >= last.next.size) break; state = last.next; } }
         catch { last = undefined; }
         if (last && "report" in last && !/the watch timed out/.test(last.report.split("\n")[0]!)) { changed = scheduler.report(job.id, last.report, now) || changed; looks.delete(job.id); continue; }
-        changed = scheduler.retire(job.id, `its process ended (${run.status}${run.exitCode === undefined || run.exitCode === null ? "" : `, exit ${run.exitCode}`})`) || changed;
+        changed = scheduler.retire(job.id) || changed;
         looks.delete(job.id);
         continue;
       }
@@ -127,7 +129,7 @@ export function installSpur(pi: ExtensionAPI, activity: ActivityCoordinator): vo
     for (const job of scheduler.state.jobs) {
       const runs = job.runs ?? 0, limit = runLimit(job), total = job.totalRuns ?? 0;
       if (job.timing.kind === "watch") {
-        lines.push(`${job.id} watch: ${scheduleLabel(job)} · ${job.retired !== undefined ? `stopped: ${job.retired}` : job.report !== undefined ? (job.phase.kind === "idle" ? "reported" : "reporting") : `watching, gives up ${new Date(job.timing.deadline).toLocaleString()}`}${job.prompt ? ` · ${job.prompt}` : ""}`);
+        lines.push(`${job.id} watch: ${scheduleLabel(job)} · ${job.report !== undefined ? "reporting" : `watching, gives up ${new Date(job.timing.deadline).toLocaleString()}`}${job.prompt ? ` · ${job.prompt}` : ""}`);
         continue;
       }
       const state = exhausted(job) ? `ended after ${HARD_MAX_RUNS} runs` : !job.enabled ? (runs >= limit ? "paused at its run limit" : job.stopped ? "paused after the user stopped its run" : "paused") : job.phase.kind;
@@ -365,7 +367,7 @@ export function installSpur(pi: ExtensionAPI, activity: ActivityCoordinator): vo
   pi.registerTool({
     name: "watch",
     label: "Watch",
-    description: "Watch a process's output or a file in the background and get one message back when something happens, so you can answer the user now and react later. target: the runId of a process you started with delegate, or a file path. until: match (a whole line matches the regex pattern; for a runId every line since it started counts, for a file path only lines written from now on, unless `from` says otherwise), idle (nothing is written for idleSeconds: a sign of a stall or a pause, not proof that the work finished, since healthy work can be silent), or exists (the file is there). match and idle wait for a file that is not there yet. The report arrives in this conversation as a new message starting with [watch <target>], with the matched line and the output's last lines, when the condition holds or after timeoutMinutes; a watcher reports once and cannot run away. A watch on a runId ends silently when its process ends first: the completion notice you get anyway carries the exit status and the output's end, so 'tell me when it prints X or dies' is one watch. It is one of your jobs: list shows them, cancel (id) removes one. Not for a delegate child agent (you are told when it ends) or for something remote, such as CI: run that provider's own wait command as a delegate process. Watchers look only while Pi is open and scheduling is on; output written while it is paused is read on resume, the deadline keeps running, and after a reload a watcher starts again from where `from` says.",
+    description: "Watch a process's output or a file in the background and get one message back when something happens, so you can answer the user now and react later. target: the runId of a process you started with delegate, or a file path. until: match (a whole line matches the regex pattern; for a runId every line since it started counts, for a file path only lines written from now on, unless `from` says otherwise), idle (nothing is written for idleSeconds: a sign of a stall or a pause, not proof that the work finished, since healthy work can be silent), or exists (the file is there). match and idle wait for a file that is not there yet. The report arrives in this conversation as a new message starting with [watch <target>], with the matched line and the output's last lines, when the condition holds or after timeoutMinutes; a watcher reports once and cannot run away. A watch on a runId ends silently when its process ends first: the completion notice you get anyway carries the exit status and the output's end, so 'tell me when it prints X or dies' is one watch. It is one of your jobs while it watches: list shows it, cancel (id) removes it, and it leaves the list once it has reported or its process has ended. Not for a delegate child agent (you are told when it ends) or for something remote, such as CI: run that provider's own wait command as a delegate process. Watchers look only while Pi is open and scheduling is on; output written while it is paused is read on resume, the deadline keeps running, and after a reload a watcher starts again from where `from` says.",
     promptSnippet: "Watch a process's output or a file in the background: one message back when a line matches, it goes quiet, or the file appears.",
     parameters: WatchParameters,
     execute: async (_id: string, params: WatchParams) => ({ content: [{ type: "text" as const, text: watchAct(params) }], details: structuredClone(scheduler.state) }),

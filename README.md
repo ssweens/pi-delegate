@@ -338,7 +338,7 @@ Three tools send a message back to the agent in this conversation while Pi stays
   - `match` and `idle` wait for a file that is not there yet.
   - The report is `[watch <target>] <reason> · <note>`, the line that matched, and the last 40 lines.
   - A watch on a run ends silently if its process ends first, after one last read of the output: the process's own completion notice says how it ended. There is no `until: exit`.
-  - A watcher reports once and is only listed or cancelled. It looks only while Pi is open and scheduling is on; the deadline keeps running through a pause, and after a reload it starts again from where `from` says.
+  - A watcher reports once and is only listed or cancelled. It leaves the job list once its report has been posted, or when its process ends first. It looks only while Pi is open and scheduling is on; the deadline keeps running through a pause, and after a reload it starts again from where `from` says.
 - **A run** posts `[check-in <id>] <note>` or `[cron <id>] <note>` when Pi is idle. A repeating job adds which run it is and the call that cancels it.
 - **Run limit:** a job pauses itself after `maxRuns` runs (default 25, at most 100). Resume, by the agent's tool or P on the Schedules tab, allows that many more. After 100 runs in all the job ends; the agent sets a new one only if the work still needs it.
 - **Who made it:** a job records whether the agent or the user made it. The agent is told to cancel its own jobs when their purpose is met, and to ask before touching the user's.

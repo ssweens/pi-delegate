@@ -42,8 +42,6 @@ export const JobSchema = Type.Object({
   stopped: Type.Optional(Type.Boolean()),
   /** A watcher's report, once its condition held: what its one run posts. Present: it has finished watching. */
   report: Type.Optional(Type.String()),
-  /** Why a watcher stopped watching without a report: its process ended, and Pi's own notice says how. */
-  retired: Type.Optional(Type.String()),
   maxRuns: Type.Optional(Type.Integer({ minimum: 1 })),
 });
 export const DEFAULT_MAX_RUNS = 25;
@@ -134,6 +132,9 @@ export class Scheduler {
     if (value.jobs.filter((job) => job.phase.kind === "active").length > 1) throw new Error("Multiple active jobs in snapshot");
     for (const job of value.jobs) if (job.timing.kind === "cron") cron(job.timing);
     this.state = structuredClone(value);
+    // Finished watchers saved before they were removed on finishing: a reported one whose run settled, or one
+    // marked `retired` when its process ended.
+    this.state.jobs = this.state.jobs.filter((job) => !(job.timing.kind === "watch" && ("retired" in job || (job.report !== undefined && job.phase.kind === "idle" && job.lastRun))));
     for (const job of this.state.jobs) {
       if (job.phase.kind === "active") job.phase = { kind: "uncertain", startedAt: job.phase.startedAt, reason: "Recovered active run; effects may already have occurred. Use run to acknowledge rerun risk." };
     }
@@ -227,15 +228,20 @@ export class Scheduler {
     return first;
   }
 
-  /** The active run ended. Aborted: a repeating job is paused, since the user stopped it; the others go on. Returns the job it paused. */
+  /**
+   * The active run ended. Aborted: a repeating job is paused, since the user stopped it; the others go on. A watcher
+   * has posted its one report and is removed. Returns the job it paused.
+   */
   settle(now: number, aborted: boolean): Job | undefined {
     let stopped: Job | undefined;
-    for (const job of this.state.jobs) {
+    for (let i = this.state.jobs.length - 1; i >= 0; i--) {
+      const job = this.state.jobs[i]!;
       if (job.phase.kind !== "active") continue;
+      if (job.timing.kind === "watch") { this.state.jobs.splice(i, 1); continue; }
       this.advance(job, now);
       job.lastRun = { startedAt: job.phase.startedAt, endedAt: now, aborted };
       job.phase = { kind: "idle" };
-      if (aborted && job.timing.kind !== "once" && job.timing.kind !== "watch" && job.enabled) {
+      if (aborted && job.timing.kind !== "once" && job.enabled) {
         job.enabled = false;
         job.stopped = true;
         stopped = job;
@@ -247,17 +253,17 @@ export class Scheduler {
   /** A watcher's condition held (or its deadline passed): its report waits to be posted, and it watches no more. */
   report(id: string, text: string, now: number): boolean {
     const job = this.state.jobs.find((item) => item.id === id);
-    if (!job || job.timing.kind !== "watch" || job.report !== undefined || job.retired !== undefined) return false;
+    if (!job || job.timing.kind !== "watch" || job.report !== undefined) return false;
     job.report = text;
     if (job.phase.kind === "idle") job.phase = { kind: "pending", since: now };
     return true;
   }
 
-  /** A watcher's process ended before its condition held: it watches no more and posts nothing. */
-  retire(id: string, reason: string): boolean {
-    const job = this.state.jobs.find((item) => item.id === id);
-    if (!job || job.timing.kind !== "watch" || job.report !== undefined || job.retired !== undefined) return false;
-    job.retired = reason;
+  /** A watcher's process ended before its condition held: it is removed and posts nothing; Pi's completion notice says how the process ended. */
+  retire(id: string): boolean {
+    const index = this.state.jobs.findIndex((item) => item.id === id && item.timing.kind === "watch" && item.report === undefined);
+    if (index < 0) return false;
+    this.state.jobs.splice(index, 1);
     return true;
   }
 
