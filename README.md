@@ -2,7 +2,7 @@
 
 Install from a local checkout with `pi install ./pi-delegate`. This private package is not published to npm. During the tether compatibility window, use this package instead of `pi-tether`; do not list both packages in Pi or Oven settings because both declare Path. The delegation tools, phased todo tool, `delegation` skill, and default roles all ship in the package. Nothing is copied to `~/.agents`.
 
-Requires Pi 0.99.1 or newer, below 2.0.0. Minimal delegation for pi: durable child runs, role files, fork context, steer, honest run log, a stock-Pi phased todo list, Path's unified activity view (now including Spur scheduled jobs surfaced in the Activity widget), and an away recap after idle. Path's trail (the append-only index of waypoints into the transcript, mode `trail`) is documented in [`docs/trail.md`](docs/trail.md); the older work-graph modes are in [`docs/map-modes.md`](docs/map-modes.md). Replaces pi-subagents (125 schema params, 14.8k lines, 11 tools in context) and pi-strings.
+Requires Pi 0.99.1 or newer, below 2.0.0. Minimal delegation for pi: durable child runs, role files, fork context, steer, honest run log, a stock-Pi phased todo list, a session-backed pinboard for questions and resources, Path's unified activity view (now including Spur scheduled jobs surfaced in the Activity widget), and an away recap after idle. Path's trail (the append-only index of waypoints into the transcript, mode `trail`) is documented in [`docs/trail.md`](docs/trail.md); the older work-graph modes are in [`docs/map-modes.md`](docs/map-modes.md). Replaces pi-subagents (125 schema params, 14.8k lines, 11 tools in context) and pi-strings.
 
 One tool pair, three backends:
 
@@ -449,7 +449,17 @@ To remove a set or one of its entries, edit `defaults.sets` in `~/.pi/agent/pi-d
 
 ## Activity overview
 
-**Ctrl+Shift+J** opens the existing full-screen Path view on **F5 Activity**. **F1 Overview**, **F2 Trail/Map**, **F3 Status**, and **F4 Settings** retain their contents and controls. Activity lists all current Agents with status and depth, every Todo phase and task with states and blockers, Path's overview, and the full latest Recap for the current branch. Completed, abandoned, and empty phases remain visible. Returning clears the widget's Recap but retains it in Activity. **↑↓**, **PgUp/PgDn**, and **Home/End** scroll Activity. **Esc** or **Ctrl+Shift+J** closes Activity without changing your draft. `/path` opens the original Path Overview without F5.
+**Ctrl+Shift+J** opens the existing full-screen Path view on **F5 Activity**. **F1 Overview**, **F2 Trail/Map**, **F3 Status**, and **F4 Settings** retain their contents and controls. Activity puts open Pins first, then lists current Agents with status and depth, every Todo phase and task with states and blockers, Path's overview, and the full latest Recap for the current branch. Activity has eight sub-tabs: **1 All**, **2 Pins**, **3 Agents**, **4 Processes**, **5 Todos**, **6 Path**, **7 Schedules**, and **8 Recap**. Completed, abandoned, and empty phases remain visible. Returning clears the widget's Recap but retains it in Activity. **↑↓**, **PgUp/PgDn**, and **Home/End** scroll Activity. **Esc** or **Ctrl+Shift+J** closes Activity without changing your draft. `/path` opens the original Path Overview without F5.
+
+## Pinboard
+
+The root-session `pinboard` tool keeps open questions and resources visible above transcript scrollback. `add` takes `kind: "question" | "resource"`, a short `title`, optional `detail`, and optional `target` URL or path; `update` changes a pin, `close` removes it from active attention without deleting history, `remove` deletes it, and `view` lists the current branch's pins. Each concrete question or resource should get its own pin. Keep questions open while waiting; after the user answers in normal chat and you have acted on that answer, close the pin. Close resources when they have been used or addressed. The model owns this lifecycle; do not ask the user to answer or dismiss pins from Activity.
+
+Open pins lead the shared Activity widget, including compact mode, which keeps the first pin's title visible. **Ctrl+Shift+J** opens the full-screen Activity view; press **2 Pins** and use **↑↓** to inspect pins. The tab is read-only: answer questions in normal chat, and let the agent close them after addressing the answer. **Enter** or **C** copies a selected resource target. The target remains visible in the Activity view for review or manual opening.
+
+Housekeeping is occasional, not per turn. The extension attaches a hidden note to the user's next prompt only when something looks stale: an open pin untouched for 10 user prompts, a blocking warning whose child has moved on (a later segment ended, or a steer started a new one), or pins and warnings that predate the latest compaction. The note lists only those items. After a note, the next one waits for at least 10 user prompts and 15 minutes. It never changes the system prompt or starts a turn of its own, and clean state gets nothing. The agent then closes pins it has addressed and dismisses warnings whose blocker is gone.
+
+Pinboard snapshots live in the `pi_delegate.pinboard` session-entry namespace, so session branches keep separate pin state and reload restores it.
 
 ## Watching children
 

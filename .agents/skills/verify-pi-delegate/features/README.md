@@ -56,6 +56,7 @@ state, commands, and observable proof.
 - [Control running work](./control.md) covers `delegate_ctl` roles, status, and result output
   with collapsed and expanded rows.
 - [Mom background map](./mom.md) covers the `/mom settings` UI and the map the model maintains.
+- [Activity pinboard](./pinboard.md) covers persistent questions/resources, answering, and branch restore.
 - [Install the extension](./install.md) covers packing, isolated install, tool registration,
   roles, and the ACP runtime handshake.
 

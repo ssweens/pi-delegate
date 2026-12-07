@@ -43,6 +43,8 @@ import { processOwner, storageDirForManager } from "./storage.js";
 import { isPiStringsWorkerProcess } from "./util/process.ts";
 import { installMom } from "./mom/index.js";
 import { activityFor } from "./ui/activity.js";
+import { installPinboard } from "./pinboard-ext.ts";
+import { installMaintenance } from "./maintenance.ts";
 import { installSpur } from "./spur/logic.js";
 import { installRecap } from "./recap.ts";
 import { DEFAULT_DELEGATE_SETTINGS, MODEL_SET_NAME, pickModel, readDelegateSettings, saveDelegateSettings } from "./delegate-settings.ts";
@@ -675,9 +677,12 @@ function childLoader(run: Run, settingsManager: SettingsManager, reopen: boolean
 	});
 }
 export default function (pi: ExtensionAPI) {
+	const activity = activityFor(pi);
 	const work = installDelegate(pi), anchor = installMom(pi);
-	installRecap(pi, activityFor(pi), { work, anchor });
-	installSpur(pi, activityFor(pi));
+	installRecap(pi, activity, { work, anchor });
+	installSpur(pi, activity);
+	installPinboard(pi, activity);
+	installMaintenance(pi, work);
 }
 
 /**

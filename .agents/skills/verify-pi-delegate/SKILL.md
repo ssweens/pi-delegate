@@ -6,7 +6,7 @@ description: Drive pi-delegate the way a user does. Real Pi TUI in tmux with the
 # Verify pi-delegate
 
 pi-delegate is a Pi extension, not a standalone app. Its user surface is the Pi terminal UI with the
-extension loaded: the `delegate`, `delegate_ctl`, `todo`, and `mom` tools, the `/mom`, `/todo`,
+extension loaded: the `delegate`, `delegate_ctl`, `todo`, `pinboard`, and `mom` tools, the `/mom`, `/todo`,
 `/agents`, and `/deals` commands, the Agents panel, and the Mom settings UI. There is no web UI and
 no HTTP API of its own. Every recipe below drives that real surface. Only the remote model is
 scripted, through the repo's own loopback provider (`test/fixture.ts`), which is a supported Pi
@@ -79,7 +79,7 @@ not started by this verification run.
 - The captured pane shows `FIXTURE-READY` within 15 seconds of launch.
 - The captured pane contains no `[Extension issues]` and no `shortcut conflict`.
 - `npm run check:install` passes for install-path questions (it packs, installs into an isolated
-  Pi, and asserts the `delegate`, `delegate_ctl`, `todo`, and `mom` tools each register exactly
+  Pi, and asserts the `delegate`, `delegate_ctl`, `todo`, `pinboard`, and `mom` tools each register exactly
   once, the `reviewer`/`scout`/`worker` roles load, and both ACP adapters answer `initialize`
   with `protocolVersion 1`).
 

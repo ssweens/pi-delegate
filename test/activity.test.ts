@@ -156,10 +156,10 @@ test("full-size Activity has a tab per section and Schedules controls jobs throu
 	const requests: unknown[] = [];
 	owner.setSpurControl(request => { requests.push(request); return ""; });
 	const all = owner.renderOverview(styler, 80).join("\n");
-	for (const tab of ["1 All", "2 Agents", "3 Processes", "4 Todos", "5 Path", "6 Schedules", "7 Recap"]) assert.match(all, new RegExp(tab));
+	for (const tab of ["1 All", "2 Pins", "3 Agents", "4 Processes", "5 Todos", "6 Path", "7 Schedules", "8 Recap"]) assert.match(all, new RegExp(tab));
 	assert.match(all, /sugg-watch · Every 6 minutes · in 5m · idle/);
 	assert.doesNotMatch(all, /Prompt:/);
-	assert.equal(owner.activityInput("6"), true);
+	assert.equal(owner.activityInput("7"), true);
 	const schedules = owner.renderOverview(styler, 80).join("\n");
 	assert.match(schedules, /› sugg-watch/);
 	assert.match(schedules, /Schedule: Every 6 minutes/);

@@ -18,7 +18,7 @@ const runtimeBinaries = ["dist/pi-acp.js", "dist/amp-acp.js"];
 const runtimeModule = "dist/acpx-runtime/runtime.js";
 const required = [
 	"package.json", "README.md", "LICENSE", "NOTICE.md", "vendor/acpx/LICENSE", "vendor/pi-acp/LICENSE",
-	"src/index.ts", "src/inspector.ts", "src/recap.ts", "src/transcript.ts", "src/todo-ext.ts", "src/todo-render.ts", "src/todo.ts",
+	"src/index.ts", "src/inspector.ts", "src/recap.ts", "src/transcript.ts", "src/todo-ext.ts", "src/todo-render.ts", "src/todo.ts", "src/pinboard.ts", "src/pinboard-ext.ts", "src/maintenance.ts",
 	"src/mom/index.ts", "src/mom/mom-tools.ts", "src/trail/watcher.ts", "src/trail/record.ts", "src/mom/modes.ts", "src/mom/v2.ts", "src/mom/classify.ts", "src/mom/model-picker.ts", "src/ui/activity.ts", "src/ui/panel.ts", "src/work/projection.ts",
 	"src/acp-backend.ts", "src/acp/runtime/acpx-runtime.ts", "src/acp/domain/types.ts",
 	...runtimeBinaries, runtimeModule,
@@ -64,6 +64,7 @@ try {
 	assert.equal(tools.filter((name) => name === "delegate").length, 1);
 	assert.equal(tools.filter((name) => name === "delegate_ctl").length, 1);
 	assert.equal(tools.filter((name) => name === "todo").length, 1);
+	assert.equal(tools.filter((name) => name === "pinboard").length, 1);
 	assert.equal(tools.filter((name) => name === "path").length, 1);
 	const skill = loader.getSkills().skills.find((skill) => skill.name === "delegation"); assert(skill);
 	assert.match(readFileSync(skill.filePath, "utf8"), /delegate-model-setup/);

@@ -72,6 +72,14 @@ export default function (pi: any) {
 			return { consume: true };
 		});
 	} });
+	pi.registerCommand("fixture-pinboard", { handler: async (_args: string, ctx: any) => {
+		const result = await tools.get("pinboard").execute("fixture-pinboard", { op: "add", kind: "question", title: "PIN-QUESTION: which artifact?", detail: "Choose the reviewed HTML variant." }, undefined, undefined, ctx);
+		trace({ event: "pinboard-add", details: result.details });
+	} });
+	pi.registerCommand("fixture-pinboard-view", { handler: async (_args: string, ctx: any) => {
+		const result = await tools.get("pinboard").execute("fixture-pinboard-view", { op: "view" }, undefined, undefined, ctx);
+		trace({ event: "pinboard-view", details: result.details });
+	} });
 	pi.registerCommand("fixture-process", { handler: async (args: string, ctx: any) => {
 		const result = await tools.get("delegate").execute("fixture", { backend: "process", command: args || "printf 'PROCESS-LIVE\\n'; sleep 60", task: "Process terminal walk", cwd: ctx.cwd }, undefined, undefined, ctx);
 		trace({ event: "process-launch", details: result.details });

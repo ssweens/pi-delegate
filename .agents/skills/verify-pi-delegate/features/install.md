@@ -6,7 +6,7 @@ tools, roles, and runtime with no help from the checkout.
 ## Sub-features
 
 - `install-pack` packs only the files users need (no tests, scripts, or vendored sources).
-- `install-tools` registers `delegate`, `delegate_ctl`, `todo`, and `mom` exactly once each.
+- `install-tools` registers `delegate`, `delegate_ctl`, `todo`, `pinboard`, and `mom` exactly once each.
 - `install-roles` loads the `reviewer`, `scout`, and `worker` roles.
 - `install-acp` answers an ACP `initialize` from both bundled adapters with `protocolVersion 1`
   resolving every dependency inside the installed package.
@@ -30,10 +30,10 @@ npm run check:install
 ```
 
 - **Pack.** The dry run asserts every required file is packed (extension sources, Mom runtime,
-  roles, delegation skill, docs, ACP binaries, runtime module) and no test, script,
+  roles, pinboard domain and tool, delegation skill, docs, ACP binaries, runtime module) and no test, script,
   `node_modules`, or stray vendor source ships.
 - **Tools.** After `pi install <tarball>` into the isolated home, the loader reports no
-  extension errors and each of `delegate`, `delegate_ctl`, `todo`, and `mom` appears exactly
+  extension errors and each of `delegate`, `delegate_ctl`, `todo`, `pinboard`, and `mom` appears exactly
   once. The `delegation` skill resolves with `Model per role` content.
 - **Roles.** `loadRoles` from the installed copy returns exactly `reviewer`, `scout`,
   `worker`.

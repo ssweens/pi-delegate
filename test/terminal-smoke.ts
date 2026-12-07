@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import { provider, sandbox, deferred } from "./fixture.ts";
 import { textOf } from "../src/util/text.ts";
+import { QUIET_TURNS } from "../src/maintenance.ts";
 
 const api = await provider(), box = sandbox(api.url);
 const socket = `delegate-qc-${process.pid}`;
@@ -90,6 +91,79 @@ async function checkBlockedWarning(mode: string) {
 		api.onUnscripted(undefined);
 	}
 }
+async function checkPinboard(mode: string) {
+	await command("/fixture-pinboard");
+	await expect(/PIN-QUESTION: which artifact\?/);
+	save(`${mode}-pinboard-widget`);
+	text("\x1b[107;6u"); await expect(/Pins · 1 open · 1 awaiting · \? PIN-QUESTION/);
+	save(`${mode}-pinboard-compact`);
+	text("\x1b[107;6u");
+	await command("/fixture-activity");
+	text("\x1b[106;6u"); await expect(/F5 Activity/);
+	key("2"); await expect(/Choose the reviewed HTML variant/);
+	save(`${mode}-pinboard-tab`);
+	const add = readFileSync(join(box.root, "trace.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line)).findLast((event: any) => event.event === "pinboard-add")!;
+	const pin = add.details.state.pins[0];
+	key("Enter"); await expect(/Answer questions in chat/);
+	key("d"); await expect(/The agent closes pins after addressing them/);
+	assert.match(capture(), /PIN-QUESTION: which artifact\?/);
+	assert.doesNotMatch(capture(), /Answer: ▏|D dismisses a pin/);
+	save(`${mode}-pinboard-read-only`);
+	key("Escape"); await expect(/FIXTURE-READY/); key("C-u");
+	const answer = "Use the reviewed variant.", requestStart = api.requests.length;
+	api.script(answer,
+		{ tool: { name: "pinboard", arguments: { op: "close", id: pin.id } } },
+		{ text: "PIN-ANSWER-ACK" });
+	text(answer); key("Enter"); await expect(/PIN-ANSWER-ACK/);
+	save(`${mode}-pinboard-normal-chat-answer`);
+	assert.equal(api.requests.slice(requestStart).reduce((count: number, request: any) => count + housekeeping(request).length, 0), 0, "a fresh pin earns no housekeeping note");
+	const calls = api.requests.slice(requestStart).flatMap((request: any) => request.messages.flatMap((message: any) => message.tool_calls ?? []));
+	const closeCall = calls.find((call: any) => call.function?.name === "pinboard" && JSON.parse(call.function.arguments).op === "close");
+	assert.equal(JSON.parse(closeCall?.function.arguments ?? "{}").id, pin.id, "the model closes the same pin through its tool");
+	const traceCount = readFileSync(join(box.root, "trace.jsonl"), "utf8").trim().split("\n").length;
+	await command("/fixture-pinboard-view");
+	const deadline = Date.now() + 15000;
+	let view: any;
+	while (Date.now() < deadline) {
+		const events = readFileSync(join(box.root, "trace.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+		view = events.slice(traceCount).findLast((event: any) => event.event === "pinboard-view");
+		if (view?.details.state.pins[0]?.id === pin.id) break;
+		await sleep(50);
+	}
+	assert.equal(view?.details.state.pins[0]?.status, "closed");
+	await command("/fixture-activity"); text("\x1b[106;6u"); await expect(/F5 Activity/); key("2");
+	await expect(/PIN-QUESTION: which artifact\? · closed/);
+	save(`${mode}-pinboard-closed`);
+	key("Escape"); await expect(/FIXTURE-READY/); key("C-u");
+	// Cadence: a pin left open earns one note on the 10th user prompt after it was last touched, attached to
+	// that prompt as a non-system message, and none on the next prompt.
+	await command("/fixture-pinboard"); await expect(/Pins · 1 open/);
+	const stale = readFileSync(join(box.root, "trace.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line)).findLast((event: any) => event.event === "pinboard-add")!.details.state.pins.at(-1);
+	for (let i = 1; i <= QUIET_TURNS + 1; i++) {
+		const prompt = `STALE-PROMPT-${i}`, start = api.requests.length;
+		api.script(prompt, { text: `STALE-ACK-${i}` });
+		// The fixture keys replies on the last user-role message, which the attached note becomes.
+		api.onUnscripted(request => {
+			assert.match(textOf(request.messages.findLast((message: any) => message.role === "user")?.content), /\[pi-delegate housekeeping/);
+			return { text: `STALE-ACK-${i}` };
+		});
+		text(prompt); key("Enter"); await expect(new RegExp(`STALE-ACK-${i}\\b`));
+		api.onUnscripted(undefined);
+		const request = api.requests[start];
+		assert.doesNotMatch(textOf(request.messages.find((message: any) => message.role === "system")?.content), /housekeeping/, "the system prompt is never changed");
+		const notes = housekeeping(request);
+		assert.equal(notes.length, i < QUIET_TURNS ? 0 : 1, `prompt ${i}: ${notes.length} housekeeping notes`);
+		if (i === QUIET_TURNS) {
+			assert.match(textOf(notes[0].content), new RegExp(`Pin ${stale.id} \\(question\\)[^\\n]*untouched for 10 user prompts`));
+			const messages = request.messages;
+			assert.ok(messages.indexOf(notes[0]) > messages.findLastIndex((message: any) => message.role === "user" && textOf(message.content) === prompt), "the note follows the user's prompt");
+			save(`${mode}-pinboard-housekeeping`);
+		}
+	}
+}
+/** Housekeeping notes the model received in one request, outside the system prompt. */
+const housekeeping = (request: any) => request.messages.filter((message: any) => message.role !== "system" && textOf(message.content).includes("[pi-delegate housekeeping"));
+
 async function checkActiveFirst(mode: string) {
 	for (let i = 1; i <= 5; i++) {
 		const task = `Finished scout ${i}`;
@@ -156,6 +230,7 @@ try {
 			if (focusedSmoke === "model-review") await checkModelReview(mode);
 			else if (focusedSmoke === "active-first") await checkActiveFirst(mode);
 			else if (focusedSmoke === "blocked-warning") await checkBlockedWarning(mode);
+			else if (focusedSmoke === "pinboard") await checkPinboard(mode);
 			else throw new Error(`Unknown focused smoke: ${focusedSmoke}`);
 			tmux("kill-session", "-t", "pi"); continue;
 		}

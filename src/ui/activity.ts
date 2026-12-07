@@ -13,6 +13,7 @@ import { type Job, type Request, type Snapshot, scheduleLabel, runLimit, exhaust
 import { navKeys } from "./keys.ts";
 import { errorMessage } from "../util/text.ts";
 import { formatDuration } from "../util/format.ts";
+import type { Pin } from "../pinboard.ts";
 
 export const ACTIVITY_WIDGET_KEY = "pi-delegate.activity";
 // Keep the existing cross-extension key so a reload or a separately loaded Path host preserves the mode.
@@ -40,7 +41,7 @@ function formatCountdown(nextAt: number | null | undefined): string {
   return `in ${h}h${mm ? `${mm}m` : ''}`;
 }
 
-const ACTIVITY_VIEWS = ["All", "Agents", "Processes", "Todos", "Path", "Schedules", "Recap"] as const;
+const ACTIVITY_VIEWS = ["All", "Pins", "Agents", "Processes", "Todos", "Path", "Schedules", "Recap"] as const;
 type ActivityView = typeof ACTIVITY_VIEWS[number];
 
 function jobState(job: Job): string {
@@ -87,6 +88,7 @@ function renderSpurSectionLines(jobs: Job[], theme: Theme, width: number, compac
 /** Path's settings panel, built for a submenu: `close` returns to the panel that opened it. Undefined until it is connected. */
 /** Path's rows of the settings panel; undefined until Path is connected. */
 export type MomRowsFactory = (context: ExtensionContext, tui: TUI) => SettingsRow[] | undefined;
+export interface ActivityPinActions { copy(target: string): Promise<void> }
 
 /** Compose one outer frame around already-unframed section rows. */
 export function renderActivityLines(sections: readonly (readonly string[])[], theme: Theme, width: number, focused = false): string[] {
@@ -143,6 +145,10 @@ export class ActivityCoordinator {
 	private selectedJob = 0;
 	private confirmRemove?: string;
 	private spurNotice = "";
+	private pins: Pin[] = [];
+	private pinActions?: ActivityPinActions;
+	private selectedPinId?: string;
+	private pinNotice = "";
 	private momRowsFactory?: MomRowsFactory;
 	private spinner?: ReturnType<typeof setInterval>;
 
@@ -174,6 +180,15 @@ export class ActivityCoordinator {
 		this.todos = structuredClone(state);
 		this.tui?.requestRender();
 	}
+
+	setPins(pins: readonly Pin[]): void {
+		this.pins = structuredClone([...pins]);
+		const rows = this.pinRows();
+		if (!rows.some(pin => pin.id === this.selectedPinId)) this.selectedPinId = rows[0]?.id;
+		this.tui?.requestRender();
+	}
+
+	setPinActions(actions: ActivityPinActions): void { this.pinActions = actions; }
 
 	setRecap(recap: string | undefined): void {
 		this.recap = recap;
@@ -210,7 +225,8 @@ export class ActivityCoordinator {
 			this.showView(ACTIVITY_VIEWS[(index + ACTIVITY_VIEWS.length) % ACTIVITY_VIEWS.length]!);
 			return true;
 		}
-		if (/^[1-7]$/.test(data)) { this.showView(ACTIVITY_VIEWS[Number(data) - 1]!); return true; }
+		if (/^[1-8]$/.test(data)) { this.showView(ACTIVITY_VIEWS[Number(data) - 1]!); return true; }
+		if (this.view === "Pins") return this.pinInput(data, nav);
 		if (this.view !== "Schedules") return false;
 		const jobs = this.spur.jobs;
 		if ((nav === "up" || nav === "down") && jobs.length) {
@@ -236,7 +252,8 @@ export class ActivityCoordinator {
 	}
 
 	activityHints(): string {
-		const tabs = "←/→ or 1–7 tabs";
+		const tabs = "←/→ or 1–8 tabs";
+		if (this.view === "Pins") return joinHints(tabs, this.pins.length > 0 && "↑↓ select", this.pins.some(pin => pin.target) && "Enter/C copy target");
 		if (this.view !== "Schedules") return tabs;
 		const any = this.spur.jobs.length > 0;
 		return joinHints(tabs, any && "↑↓ select", any && "P pause/resume", any && "N run now", any && "D remove", this.spur.paused ? "G resume all" : "G pause all");
@@ -246,6 +263,72 @@ export class ActivityCoordinator {
 		this.view = view;
 		this.confirmRemove = undefined;
 		this.spurNotice = "";
+		this.pinNotice = "";
+	}
+
+	private pinRows(): Pin[] {
+		const rank = (pin: Pin) => pin.status === "open" ? (pin.kind === "question" ? 0 : 1) : 2;
+		return this.pins.map((pin, index) => ({ pin, index })).sort((a, b) => rank(a.pin) - rank(b.pin) || a.index - b.index).map(row => row.pin);
+	}
+
+	private pinLines(theme: Theme, width: number, detailed = false, compact = false): string[] {
+		const rows = this.pinRows(), open = rows.filter(pin => pin.status === "open"), questions = open.filter(pin => pin.kind === "question");
+		if (!detailed && !open.length) return [];
+		const first = open[0];
+		const summary = `${open.length} open${questions.length ? ` · ${questions.length} awaiting` : ""}`;
+		const heading = theme.bold(theme.fg("accent", "Pins")) + theme.fg("muted", ` · ${summary}${first ? ` · ${first.kind === "question" ? "? " : "↗ "}${first.title}` : ""}`);
+		if (compact) return [heading];
+		const lines = wrapTextWithAnsi(heading, width);
+		if (!detailed) {
+			for (const pin of open) lines.push(...this.pinRowLines(pin, theme, width, false));
+			return lines;
+		}
+		if (!rows.length) lines.push(theme.fg("muted", "No pinned questions or resources."));
+		for (const pin of rows) lines.push(...this.pinRowLines(pin, theme, width, pin.id === this.selectedPinId));
+		if (rows.length) lines.push("", ...wrapTextWithAnsi(theme.fg("muted", "Answer questions in chat; the agent closes pins after addressing them. Enter/C copies a target."), width));
+		if (this.pinNotice) lines.push("", ...wrapTextWithAnsi(theme.fg("accent", this.pinNotice), width));
+		return lines;
+	}
+
+	private pinRowLines(pin: Pin, theme: Theme, width: number, selected: boolean): string[] {
+		const marker = pin.status === "open" ? pin.kind === "question" ? "?" : "↗" : "–";
+		const label = `${selected ? "›" : " "} ${marker} ${pin.title}${pin.status === "closed" ? " · closed" : ""}`;
+		const style = selected ? theme.bold(theme.fg("accent", label)) : pin.status === "open" ? theme.fg("text", label) : theme.fg("muted", label);
+		const lines = wrapTextWithAnsi(style, width);
+		for (const [prefix, value] of [["  ", pin.detail], ["  Target: ", pin.target]] as const) {
+			if (value) lines.push(...wrapTextWithAnsi(value, Math.max(1, width - prefix.length)).map(part => `${prefix}${part}`));
+		}
+		return lines;
+	}
+
+	private pinInput(data: string, nav: ReturnType<typeof navKeys>): boolean {
+		const rows = this.pinRows();
+		if ((nav === "up" || nav === "down") && rows.length) {
+			const index = Math.max(0, rows.findIndex(pin => pin.id === this.selectedPinId));
+			this.selectedPinId = rows[Math.max(0, Math.min(rows.length - 1, index + (nav === "up" ? -1 : 1)))]?.id;
+			this.pinNotice = "";
+			return true;
+		}
+		const pin = rows.find(item => item.id === this.selectedPinId) ?? rows[0];
+		if (!pin) return false;
+		if (nav === "confirm") {
+			if (pin.target) void this.copyPinTarget(pin);
+			else this.pinNotice = "Answer questions in chat; the agent closes pins after addressing them.";
+			return true;
+		}
+		if (data === "d") { this.pinNotice = "The agent closes pins after addressing them."; return true; }
+		if (data === "c") { void this.copyPinTarget(pin); return true; }
+		return false;
+	}
+
+	private async copyPinTarget(pin: Pin): Promise<void> {
+		if (!pin.target) { this.pinNotice = "This pin has no target to copy."; this.tui?.requestRender(); return; }
+		try {
+			if (!this.pinActions) throw new Error("Pin actions are unavailable.");
+			await this.pinActions.copy(pin.target); this.pinNotice = `Copied: ${pin.target}`;
+		}
+		catch (error) { this.pinNotice = errorMessage(error); }
+		this.tui?.requestRender();
 	}
 
 	private control(request: Request, done: string): void {
@@ -317,6 +400,7 @@ export class ActivityCoordinator {
 		const processSection = (label: string, runs: typeof processes) =>
 			[heading(label), ...(runs.length ? runs.map(run => processLine(run, theme, inner)) : [theme.fg("muted", "No current processes.")])];
 		const sections: Record<Exclude<ActivityView, "All">, () => string[]> = {
+			Pins: () => this.pinLines(theme, inner, true),
 			Agents: () => agentSection("Agents", [...agents, ...finishedAgents]),
 			Processes: () => processSection("Processes", [...processes, ...finishedProcesses]),
 			Todos: () => renderTodoOverviewLines(this.todos, theme, width),
@@ -327,12 +411,13 @@ export class ActivityCoordinator {
 		const tabs = ACTIVITY_VIEWS.map((view, index) => view === this.view
 			? theme.bold(theme.fg("accent", `[${index + 1} ${view}]`)) : theme.fg("muted", ` ${index + 1} ${view} `)).join("");
 		const body = this.view === "All" ? [
+			this.pinLines(theme, inner),
 			...(agents.length ? [agentSection("Agents", agents)] : []),
 			...(processes.length ? [processSection("Processes", processes)] : []),
 			...(finishedAgents.length || !agents.length ? [agentSection(agents.length ? "Finished agents" : "Agents", finishedAgents)] : []),
 			...(finishedProcesses.length ? [processSection(processes.length ? "Finished processes" : "Processes", finishedProcesses)] : []),
 			...(["Todos", "Path", "Schedules", "Recap"] as const).map(view => sections[view]()),
-		].flatMap((lines, index) => index ? ["", ...lines] : lines) : sections[this.view]();
+		].filter(lines => lines.length).flatMap((lines, index) => index ? ["", ...lines] : lines) : sections[this.view]();
 		return [...wrapTextWithAnsi(tabs, inner), "", ...body];
 	}
 
@@ -375,6 +460,7 @@ export class ActivityCoordinator {
 		const inner = Math.max(1, outer - 4);
 		const sections: string[][] = [];
 		const mom = this.mom?.();
+		sections.push(this.pinLines(theme, inner + 4, false, this.compact));
 		if (this.panel) sections.push(...this.panel.renderSections(inner + 4, this.compact));
 		if (this.todos) sections.push(renderTodoSectionLines(this.todos, theme, inner + 4, this.compact));
 		this.spin(Boolean(mom?.trail && spinning(mom.status)));
