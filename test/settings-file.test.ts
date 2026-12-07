@@ -1,6 +1,7 @@
 import "./setup.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { defineSection, readSettings, writeSettings } from "../src/settings-file.ts";
 import { isRecord } from "../src/util/text.ts";
@@ -40,6 +41,36 @@ test("model sets merge by set and by role, and survive a base approval", async (
 		approved: { scout: entry("fixture/scout") },
 		sets: { codex: { scout: entry("codex/small"), oracle: entry("codex/big") }, anthropic: { oracle: entry("anthropic/big") } },
 	});
+});
+
+test("a write touches only what it names: unknown sections and fields survive", async (t) => {
+	const file = join(tempDir("pi-delegate-scope-", t), "pi-delegate.json");
+	const entry = (spec: string) => ({ spec, approvedAt: 1 });
+	// What a newer version might have written: a section and a defaults field this version does not know.
+	writeFileSync(file, JSON.stringify({
+		future: { keep: true },
+		defaults: { approved: { scout: entry("old/scout") }, sets: { codex: { oracle: entry("codex/big") } }, laterField: [1, 2] },
+		ratings: { entries: { "a/b": { score: 1, source: "x" } }, laterField: "r" },
+		delegate: { mode: "orchestrator", laterKnob: 3 },
+	}));
+	await writeSettings({ defaults: { approved: { scout: entry("new/scout") } } }, file);
+	await writeSettings({ delegate: { maxDepth: 2 } }, file);
+	await writeSettings({ ratings: { entries: { "c/d": { score: 2, source: "y" } } } }, file);
+	assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), {
+		future: { keep: true },
+		defaults: { approved: { scout: entry("new/scout") }, sets: { codex: { oracle: entry("codex/big") } }, laterField: [1, 2] },
+		ratings: { entries: { "a/b": { score: 1, source: "x" }, "c/d": { score: 2, source: "y" } }, laterField: "r" },
+		delegate: { mode: "orchestrator", laterKnob: 3, maxDepth: 2 },
+	});
+});
+
+test("a settings file that cannot be read is refused, never overwritten", async (t) => {
+	const file = join(tempDir("pi-delegate-corrupt-", t), "pi-delegate.json");
+	for (const text of ['{"defaults": {"approved": ', "[1, 2]"]) {
+		writeFileSync(file, text);
+		await assert.rejects(writeSettings({ todo: { reminders: true } }, file), /was not overwritten/);
+		assert.equal(readFileSync(file, "utf8"), text);
+	}
 });
 
 test("a section's save validates against its normalizer and keeps the exact error text", async (t) => {

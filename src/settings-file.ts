@@ -59,22 +59,43 @@ export const legacySettings = (agentDir: string = getAgentDir()) => ({
 	ratings: join(agentDir, "delegate-ratings.json"),
 });
 
-/** Never throws: a settings file that cannot be read is read as empty, and a section keeps whatever
- *  shape it has (each caller validates its own section, as it always did). */
+/** The sections this version knows, as a typed view. Each caller validates its own section's shape. */
+function known(value: Record<string, unknown>): SettingsFile {
+	return {
+		...(isRecord(value.delegate) ? { delegate: value.delegate } : {}),
+		...(isRecord(value.mom) ? { mom: value.mom } : {}),
+		...(isRecord(value.path) ? { path: value.path } : {}),
+		...(isRecord(value.todo) ? { todo: value.todo } : {}),
+		...(isRecord(value.recap) ? { recap: value.recap } : {}),
+		...(isRecord(value.defaults) ? { defaults: value.defaults as SettingsFile["defaults"] } : {}),
+		...(isRecord(value.ratings) ? { ratings: value.ratings as SettingsFile["ratings"] } : {}),
+	};
+}
+
+/** Never throws: a settings file that cannot be read is read as empty. */
 export function readSettings(file: string = settingsFile()): SettingsFile {
 	try {
-		const value = JSON.parse(readFileSync(file, "utf8")) as Record<string, unknown>;
-		return {
-			...(isRecord(value.delegate) ? { delegate: value.delegate } : {}),
-			...(isRecord(value.mom) ? { mom: value.mom } : {}),
-			...(isRecord(value.path) ? { path: value.path } : {}),
-			...(isRecord(value.todo) ? { todo: value.todo } : {}),
-			...(isRecord(value.recap) ? { recap: value.recap } : {}),
-			...(isRecord(value.defaults) ? { defaults: value.defaults as SettingsFile["defaults"] } : {}),
-			...(isRecord(value.ratings) ? { ratings: value.ratings as SettingsFile["ratings"] } : {}),
-		};
+		const value: unknown = JSON.parse(readFileSync(file, "utf8"));
+		return isRecord(value) ? known(value) : {};
 	} catch { return {}; }
 }
+
+/**
+ * The whole file as written, every key kept, for a write to merge into. A missing file is empty; a file that
+ * exists but is not a JSON object throws, so a write never replaces settings it could not read.
+ */
+function readRaw(file: string): Record<string, unknown> {
+	let text: string;
+	try { text = readFileSync(file, "utf8"); }
+	catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return {}; throw error; }
+	let value: unknown;
+	try { value = JSON.parse(text); }
+	catch (error) { throw new Error(`${file} is not valid JSON (${(error as Error).message}); fix or remove it, it was not overwritten`); }
+	if (!isRecord(value)) throw new Error(`${file} does not hold a JSON object; fix or remove it, it was not overwritten`);
+	return value;
+}
+
+const record = (value: unknown): Record<string, unknown> => isRecord(value) ? value : {};
 
 /** The older file for one of the two sections that used to have one, read only when this file has no
  *  such section — so a default approved or a rating saved before this file existed still applies. */
@@ -83,27 +104,36 @@ export function readLegacySection<K extends "defaults" | "ratings">(section: K, 
 	catch { return undefined; }
 }
 
-/** Merge one write into the file: sections merge key-wise and inner maps merge entry-wise, so two
- *  writers that never see each other's change (a Path setting, an approved role) cannot drop it. */
-export function mergeSettings(current: SettingsFile, patch: SettingsFile): SettingsFile {
-	const next: SettingsFile = { ...current };
-	if (patch.delegate) next.delegate = { ...current.delegate, ...patch.delegate };
-	if (patch.mom) next.mom = { ...current.mom, ...patch.mom };
-	if (patch.path) next.path = { ...current.path, ...patch.path };
-	if (patch.todo) next.todo = { ...current.todo, ...patch.todo };
-	if (patch.recap) next.recap = { ...current.recap, ...patch.recap };
+/**
+ * Merge one write into the file, touching only what the patch names: a section merges key-wise, and the maps
+ * inside `defaults` and `ratings` merge entry-wise (an entry itself is replaced whole). Everything else is kept
+ * as it was, including sections and fields this version does not know, so a writer from an older or newer
+ * version, or one that never saw another's change (a Path setting, an approved role, a model set), cannot drop it.
+ */
+export function mergeSettings(current: Record<string, unknown>, patch: SettingsFile): Record<string, unknown> {
+	const next: Record<string, unknown> = { ...current };
+	for (const name of ["delegate", "mom", "path", "todo", "recap"] as const) {
+		if (patch[name]) next[name] = { ...record(current[name]), ...patch[name] };
+	}
 	if (patch.defaults) {
-		const approved = { ...current.defaults?.approved, ...patch.defaults.approved };
-		const legacyCatalog = current.defaults?.catalogAtApproval;
+		const { catalogAtApproval: legacyCatalog, ...was } = record(current.defaults) as NonNullable<SettingsFile["defaults"]> & Record<string, unknown>;
+		const approved = { ...was.approved, ...patch.defaults.approved };
+		// The file-wide catalog of older versions moves onto each approval that lacks its own, then goes.
 		if (legacyCatalog?.length) for (const [role, entry] of Object.entries(approved)) {
 			if (!entry.catalogAtApproval) approved[role] = { ...entry, catalogAtApproval: legacyCatalog };
 		}
-		const sets = { ...current.defaults?.sets };
-		for (const [name, roles] of Object.entries(patch.defaults.sets ?? {})) sets[name] = { ...sets[name], ...roles };
-		next.defaults = { approved, ...(Object.keys(sets).length ? { sets } : {}) };
+		const defaults: Record<string, unknown> = { ...was, approved };
+		if (patch.defaults.sets) {
+			const sets = { ...was.sets };
+			for (const [name, roles] of Object.entries(patch.defaults.sets)) sets[name] = { ...sets[name], ...roles };
+			defaults.sets = sets;
+		}
+		next.defaults = defaults;
 	}
-	if (patch.ratings) next.ratings = { ...current.ratings, ...patch.ratings,
-		entries: { ...current.ratings?.entries, ...patch.ratings.entries } };
+	if (patch.ratings) {
+		const was = record(current.ratings) as NonNullable<SettingsFile["ratings"]>;
+		next.ratings = { ...was, ...patch.ratings, entries: { ...was.entries, ...patch.ratings.entries } };
+	}
 	return next;
 }
 
@@ -116,15 +146,15 @@ export async function writeSettings(patch: SettingsFile, file: string = settings
 		// Fold in whatever a legacy file still holds for a section this file does not have yet, before the
 		// patch is merged: otherwise the first write would create that section with only its own change, and
 		// a read that prefers this file would quietly drop everything the legacy file had.
-		const current = readSettings(file), seeded: SettingsFile = { ...current };
+		const seeded = { ...readRaw(file) };
 		for (const section of ["defaults", "ratings"] as const) {
-			if (seeded[section]) continue;
+			if (seeded[section] !== undefined) continue;
 			const legacy = readLegacySection(section, dirname(file));
 			if (legacy) seeded[section] = legacy;
 		}
 		const next = mergeSettings(seeded, patch);
 		await writeFileAtomic(file, `${JSON.stringify(next, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-		return next;
+		return known(next);
 	} finally { await release(); }
 }
 
