@@ -129,15 +129,20 @@ test("Scheduled and Pins rows fit inside the widget frame instead of wrapping", 
 	const live = { all: () => [], processes: () => [], activity: () => ({ messages: [], activeTools: new Map() }), subscribe: () => () => {}, steer: async () => {}, cancel: async () => {} } as any;
 	const coordinator = new ActivityCoordinator();
 	coordinator.install(context, live, async () => {});
-	const job = { id: "job_b827d4baf5f4", prompt: "First live run EXA-1 on example-app: when it ends", timing: { kind: "watch", target: "process-95e2a1c5-19e7-47bc-9fbc-3998bb1c1306", until: "match", pattern: ".*run ended.*", deadline: Date.now() + 60_000, intervalSeconds: 10 }, nextAt: null, enabled: true, phase: { kind: "idle" } };
+	const job = { id: "job_b827d4baf5f4", prompt: "First live run EXA-1 on example-app: when it ends", timing: { kind: "watch", target: "process-95e2a1c5-19e7-47bc-9fbc-3998bb1c1306", run: "process-95e2a1c5-19e7-47bc-9fbc-3998bb1c1306", until: "match", pattern: ".*run ended.*", deadline: Date.now() + 60_000, intervalSeconds: 10 }, nextAt: null, enabled: true, phase: { kind: "idle" } };
 	coordinator.setSpur({ version: 1, paused: false, jobs: [job as any] });
 	const widget = factory(tui, theme);
 	for (const width of [60, 110]) {
 		const lines: string[] = widget.render(width);
 		assert.ok(lines.every(line => visibleWidth(line) <= width), `line exceeds width ${width}`);
 		assert.equal(lines.length, 4, `frame, heading, one job row, legend at width ${width}: ${lines.join("\n")}`);
-		assert.match(lines[2]!, /job_b827d4baf5f4.*…/, "the job row is truncated, not wrapped");
-		assert.ok(lines[2]!.endsWith("│"));
+		assert.ok(lines[2]!.endsWith("│"), "the job row is cut to fit, not wrapped");
+		assert.doesNotMatch(lines[2]!, /job_b827d4baf5f4|95e2a1c5-19e7|run ended|no next run|\[idle\]/);
+	}
+	const wide = widget.render(110).join("\n");
+	assert.match(wide, /Scheduled · 1/);
+	assert.match(wide, /First live run EXA-1 on example-app: when it ends  waiting for a match · times out in 1m/);
+	{
 	}
 	coordinator.setSpur({ version: 1, paused: false, jobs: [] });
 	coordinator.setPins([{ id: "pin-1", kind: "question", title: `Which ${"long ".repeat(30)}artifact?`, status: "open", createdAt: 1, updatedAt: 1 }]);
@@ -184,11 +189,13 @@ test("full-size Activity has a tab per section and Schedules controls jobs throu
 	owner.setSpurControl(request => { requests.push(request); return ""; });
 	const all = owner.renderOverview(styler, 80).join("\n");
 	for (const tab of ["1 All", "2 Pins", "3 Agents", "4 Processes", "5 Todos", "6 Path", "7 Schedules", "8 Recap"]) assert.match(all, new RegExp(tab));
-	assert.match(all, /sugg-watch · Every 6 minutes · in 5m · idle/);
+	assert.match(all, /  Check the two Harness suggestion runs  Every 6 minutes · in 5m/);
+	assert.doesNotMatch(all, /sugg-watch|idle/, "rows show purpose and status, not ids or phases");
 	assert.doesNotMatch(all, /Prompt:/);
 	assert.equal(owner.activityInput("7"), true);
 	const schedules = owner.renderOverview(styler, 80).join("\n");
-	assert.match(schedules, /› sugg-watch/);
+	assert.match(schedules, /› Check the two Harness suggestion runs/);
+	assert.match(schedules, /Job: sugg-watch/, "the id stays in the detail panel");
 	assert.match(schedules, /Schedule: Every 6 minutes/);
 	assert.match(schedules, /Last run: never/);
 	assert.match(schedules, /Runs: 0 of 25 · 0 of 100 in all/);

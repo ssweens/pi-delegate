@@ -1,12 +1,13 @@
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
-import { type Component, type Focusable, type TUI, type TuiMouseEvent, truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { basename } from "node:path";
+import { type Component, type Focusable, type TUI, type TuiMouseEvent, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { AgentsPanel, currentExecutions, type LiveSource } from "../inspector.js";
 import { agentProgress, agentWarning, frame, runLine, withLegend, processLine } from "../render.js";
 import { renderTodoOverviewLines, renderTodoSectionLines } from "../todo-render.js";
 import type { TodoState } from "../todo.js";
 import { COMPACT_KEY, FOCUS_KEY, momSectionLines, type PanelView } from "./panel.ts";
 import { agentListHint, chordLabel, hint, joinHints } from "./hints.ts";
-import { cut } from "./text.ts";
+import { cut, fit, fitPad } from "./text.ts";
 import { SPIN_MS, spinning } from "./trail-view.ts";
 import type { SettingsRow } from "./settings-panel.ts";
 import { type Job, type Request, type Snapshot, scheduleLabel, runLimit, exhausted, HARD_MAX_RUNS } from "../spur/scheduler.ts";
@@ -69,20 +70,49 @@ function jobDetailLines(job: Job, theme: Theme, width: number): string[] {
   return lines;
 }
 
-function renderSpurSectionLines(jobs: Job[], theme: Theme, width: number, compact = false): string[] {
-  const heading = theme.bold(theme.fg("accent", "Scheduled"));
-  if (!jobs.length) return compact ? [] : [heading, "  No scheduled jobs."];
-  const lines: string[] = [];
-  for (const j of jobs.slice(0, compact ? 1 : 5)) {
-    const sched = scheduleLabel(j);
-    const cd = formatCountdown(j.nextAt);
-    const phase = j.phase ? j.phase.kind : '';
-    const p = (j.prompt || '').slice(0, 30);
-    const paused = j.enabled === false ? ' (paused)' : '';
-    const line = `  ${j.id}: ${sched} ${cd} [${phase}]${paused} ${p}`;
-    lines.push(truncateToWidth(line, Math.max(1, width - 4), "…"));
+/** What a job is for: its name, else its prompt's first line. Ids belong in the detail panel, not the row. */
+function jobLabel(job: Job): string {
+  return (job.name && job.name !== job.id ? job.name : job.prompt.split("\n", 1)[0]!.trim()) || job.id;
+}
+
+/** Where it stands, in words: what a watcher waits for, or a timed job's schedule and next run. */
+function jobStatus(job: Job): string {
+  if (job.timing.kind === "watch") {
+    if (job.phase.kind === "active") return "reporting now";
+    if (job.report !== undefined) return "report queued";
+    const { target, run, until, idleSeconds, deadline } = job.timing;
+    // A process is known by its task in the Processes section, so its id adds nothing here; a file is named.
+    const file = run === undefined ? basename(target) : undefined;
+    const waiting = until === "exists" ? `${file ?? "it"} to appear` : `${until === "match" ? "a match" : `${idleSeconds}s of quiet`}${file ? ` in ${file}` : ""}`;
+    return `waiting for ${waiting} · times out ${formatCountdown(deadline)}`;
   }
-  return [heading, ...lines];
+  const state = jobState(job);
+  return `${scheduleLabel(job)} · ${state === "idle" ? formatCountdown(job.nextAt) : state}`;
+}
+
+/** One job per row: its purpose in a shared column, then its status, both cut to fit `width`. */
+function jobRows(jobs: readonly Job[], theme: Theme, width: number, selected = -1): string[] {
+  const labels = jobs.map(jobLabel), statuses = jobs.map(jobStatus);
+  const room = width - 4;
+  const widest = (texts: string[]) => Math.max(...texts.map(text => visibleWidth(text)));
+  // The status keeps its full width when it can; the label gets the rest, and never less than about a third.
+  const column = Math.max(1, Math.min(widest(labels), Math.max(room - widest(statuses), Math.floor(room * 0.35))));
+  return jobs.map((_job, index) => {
+    const chosen = index === selected;
+    const label = fitPad(labels[index]!, column);
+    const status = fit(statuses[index]!, room - column);
+    return `${chosen ? theme.fg("accent", "›") : " "} ${chosen ? theme.bold(theme.fg("accent", label)) : label}  ${theme.fg("muted", status)}`;
+  });
+}
+
+const WIDGET_JOBS = 5;
+
+function renderSpurSectionLines(jobs: Job[], theme: Theme, width: number, compact = false): string[] {
+  const heading = theme.bold(theme.fg("accent", "Scheduled")) + theme.fg("muted", ` · ${jobs.length}`);
+  if (compact) return [heading];
+  const shown = jobRows(jobs.slice(0, WIDGET_JOBS), theme, Math.max(1, width - 4));
+  const more = jobs.length - WIDGET_JOBS;
+  return [heading, ...shown, ...(more > 0 ? [theme.fg("muted", `  … ${more} more in Activity · Schedules`)] : [])];
 }
 
 /** Path's settings panel, built for a submenu: `close` returns to the panel that opened it. Undefined until it is connected. */
@@ -343,11 +373,7 @@ export class ActivityCoordinator {
 		if (!jobs.length) return [...lines, ...wrapTextWithAnsi(theme.fg("muted", "No scheduled jobs. Ask the agent to schedule one with its checkin or cron tool."), width),
 			...(detailed && this.spurNotice ? ["", ...wrapTextWithAnsi(theme.fg("accent", this.spurNotice), width)] : [])];
 		this.selectedJob = Math.min(this.selectedJob, jobs.length - 1);
-		for (const [index, job] of jobs.entries()) {
-			const selected = detailed && index === this.selectedJob;
-			const row = `${selected ? "›" : " "} ${job.id} · ${scheduleLabel(job)} · ${formatCountdown(job.nextAt)} · ${jobState(job)}`;
-			lines.push(truncateToWidth(selected ? theme.bold(theme.fg("accent", row)) : row, width, "…"));
-		}
+		lines.push(...jobRows(jobs, theme, width, detailed ? this.selectedJob : -1));
 		if (!detailed) return lines;
 		lines.push("", ...jobDetailLines(jobs[this.selectedJob]!, theme, width));
 		if (this.spurNotice) lines.push("", ...wrapTextWithAnsi(theme.fg(this.confirmRemove ? "warning" : "accent", this.spurNotice), width));
