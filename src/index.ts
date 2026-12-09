@@ -121,19 +121,23 @@ class GatedTools extends Map<string, RegisteredTool> {
 
 /** Path follows the root parent's session only. An extension that brings it is known by its tool or command (`mom` is the former name, still met in older installs). */
 const bringsMom = (extension: LoadExtensionsResult["extensions"][number]) => ["path", "mom"].some(name => extension.tools.has(name) || extension.commands.has(name));
+/** A thread goal (`pi-goal`) drives the root parent's continuation loop only; a delegated child works its brief and stops. */
+const bringsGoal = (extension: LoadExtensionsResult["extensions"][number]) =>
+	["create_goal", "get_goal", "update_goal"].some(name => extension.tools.has(name)) || extension.commands.has("goal");
 
 /**
  * The extensions a child's session runs. An installed pi-delegate would add the root parent's
  * `delegate`, `delegate_ctl` and `todo`, so it is left out. The child gets a separate todo extension
- * bound to its own session. Path is the root parent's alone: any extension that brings it (an installed
- * pi-delegate, or pi-tether) is left out too, so a child never follows, maps or advises on its own session.
+ * bound to its own session. Path and `/goal` belong to the root parent alone: any extension that brings
+ * them (pi-delegate, pi-tether, pi-goal) is left out too, so a child never follows, maps, advises on, or
+ * inherits an autonomous continuation loop from its parent's session.
  * Every other extension keeps only the tools the child may have.
  */
 function gateExtensions(run: Run, base: LoadExtensionsResult): LoadExtensionsResult {
 	const { allows } = allowlist(run);
 	const offered = run.offered = new Set(PI_BUILTIN_TOOLS);
 	const copies = new Set(base.extensions
-		.filter((extension) => extension.path !== NESTED_PATH && ([...extension.tools.keys()].some((name) => DELEGATION_TOOLS.includes(name)) || bringsMom(extension)))
+		.filter((extension) => extension.path !== NESTED_PATH && ([...extension.tools.keys()].some((name) => DELEGATION_TOOLS.includes(name)) || bringsMom(extension) || bringsGoal(extension)))
 		.map((extension) => extension.path));
 	const extensions = base.extensions.filter((extension) => !copies.has(extension.path));
 	for (const extension of extensions) {

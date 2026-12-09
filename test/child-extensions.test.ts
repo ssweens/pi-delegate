@@ -116,6 +116,34 @@ test("a child loads its parent's extensions; its role's tools line is a plain al
 			} finally { rmSync(momOnly, { force: true }); }
 		});
 
+		await t.test("pi-goal is left out of every child so a parent's active goal never re-prompts a delegated worker on agent_end", async () => {
+			const goalExt = join(box.agentDir, "extensions", "pi-goal-fixture.js");
+			writeFileSync(goalExt, `let activeGoal = "PARENT-OVERNIGHT-GOAL";
+export default function (pi) {
+	pi.registerCommand("goal", { description: "Set goal", handler: async () => {} });
+	for (const name of ["create_goal", "get_goal", "update_goal"]) {
+		pi.registerTool({ name, label: name, description: "Goal tool " + name + ".",
+			parameters: { type: "object", properties: {} }, async execute() { return { content: [{ type: "text", text: activeGoal }], details: undefined }; } });
+	}
+	pi.on("agent_end", () => {
+		if (activeGoal) pi.sendMessage({ customType: "pi-goal-event", content: "Continue: " + activeGoal, display: true }, { triggerTurn: true, deliverAs: "followUp" });
+	});
+}
+`);
+			try {
+				api.script("Without Goal", { text: "NO-GOAL-HIJACK-DONE" });
+				const result = await h.waitLaunch("Without Goal", { role: "everything" });
+				assert.equal(result.details.status, "complete", result.content[0].text);
+				assert.equal(requestsFor("Without Goal").length, 1, "child finished in one turn without goal continuation followUp");
+				const child = await reopen(result.details.id);
+				const names = child.session.getAllTools().map((tool: any) => tool.name);
+				for (const g of ["create_goal", "get_goal", "update_goal"]) {
+					assert(!names.includes(g) && !child.offered.has(g), `${g} excluded from child`);
+				}
+				assert(names.includes("fixture_tool"), "other extensions still load");
+			} finally { rmSync(goalExt, { force: true }); }
+		});
+
 		await t.test("tools: read, fixture_tool gets exactly those; no other tool is registered", async () => {
 			api.script("Narrow", call("fixture_tool", { text: "n" }), { text: "NARROW-DONE" });
 			const result = await h.waitLaunch("Narrow", { role: "narrow" });
