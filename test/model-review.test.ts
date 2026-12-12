@@ -25,17 +25,18 @@ test("a new same-provider/family/tier version blocks; keeping the current defaul
 	assert.equal(reviewDefault(approval, candidates.filter(m => m.id !== "agent-1.10-mini"), undefined, now).upgrade, undefined);
 });
 
-test("five newly usable model IDs force review a week after approval; duplicate routes, classifiers, and batch models do not inflate the count", () => {
+test("five new usable IDs are advisory before, at, and after a week; duplicate routes, classifiers, and batch models do not count", () => {
 	const current = { provider: "fixture", id: "approved", cost: { input: 1, output: 2 } };
 	const approval = { spec: "fixture/approved", approvedAt: now - 7 * 86400_000, catalogAtApproval: ["fixture/approved", "another/known"] };
 	const unrelated = Array.from({ length: 5 }, (_, i) => ({ ...current, id: `unrelated-${i}` }));
 	const available = [current, { provider: "fixture", id: "known" }, { provider: "another", id: "unrelated-0" },
 		{ provider: "fixture", id: "classifier", type: "classifier" }, { provider: "fixture", id: "scheduled:batch" }, ...unrelated.slice(0, 4)];
-	assert.deepEqual(reviewDefault(approval, available, undefined, now).blockers, []);
-	assert.match(reviewDefault(approval, [...available, unrelated[4]!], undefined, now).blockers[0], /5 new models since this role's last review/);
-	const recent = reviewDefault({ ...approval, approvedAt: now - 6 * 86400_000 }, [...available, unrelated[4]!], undefined, now);
-	assert.deepEqual(recent.blockers, [], "catalog growth within a week of review is not re-gated");
-	assert.match(recent.notices[0], /5 new models.*reviewed 6d ago/);
+	assert.doesNotMatch(reviewDefault(approval, available, undefined, now).notices.join(" "), /new models/);
+	for (const days of [6, 7, 40]) {
+		const review = reviewDefault(approval, [...available, unrelated[4]!], undefined, approval.approvedAt + days * 86400_000);
+		assert.deepEqual(review.blockers, [], `catalog growth at ${days} days must not interrupt work`);
+		assert.match(review.notices.join(" "), /5 new models since this role's last review/);
+	}
 	const upgrade = reviewDefault({ ...approval, spec: "fixture/agent-1", approvedAt: now }, [{ ...current, id: "agent-1" }, { ...current, id: "agent-2" }], undefined, now);
 	assert.match(upgrade.blockers[0], /new upgrade candidate: fixture\/agent-2/, "a direct upgrade still blocks within the week");
 });
@@ -59,7 +60,7 @@ test("OpenRouter price verification ignores window transitions, rejects material
 	assert.match(failed.notices[0], /unverified/);
 });
 
-test("real Pi tools block new candidates, price drift, and catalog growth; reapproval applies only to the chosen role", { timeout: 30_000 }, async (t) => {
+test("Pi launches approved defaults and named sets despite catalog growth; upgrades and price increases still block", { timeout: 30_000 }, async (t) => {
 	const api = await provider(), box = sandbox(api.url);
 	const modelFile = join(box.agentDir, "models.json"), settings = join(box.agentDir, "pi-delegate.json");
 	const config = JSON.parse(readFileSync(modelFile, "utf8"));
@@ -69,7 +70,7 @@ test("real Pi tools block new candidates, price drift, and catalog growth; reapp
 	const growthIds = ["catalog-a", "catalog-b", "catalog-c", "catalog-d", "catalog-e"];
 	config.providers.fixture.models.push(...growthIds.map(id => ({ ...model, id, name: id })));
 	writeFileSync(modelFile, JSON.stringify(config));
-	const details = { spec: `openrouter/${oldId}:off`, cost: { input: 0, output: 0 }, approvedAt: now };
+	const details = { spec: `openrouter/${oldId}:off`, cost: { input: 0, output: 0 }, approvedAt: Date.now() - 8 * 86400_000 };
 	// Old approvals share a baseline until they are reapproved. It must survive another role's approval.
 	const approved = { scout: details, reviewer: { ...details, spec: "fixture/fixture:off" } };
 	const payload = { data: [oldId, nextId, "fixture/agent-2.0-mini"].map((id, i) => ({ id, pricing: { prompt: i ? "0.000002" : "0.000001", completion: "0.000003" },
@@ -82,18 +83,25 @@ test("real Pi tools block new candidates, price drift, and catalog growth; reapp
 		delete process.env.PI_OFFLINE; // The fixture still routes model work to loopback; the public catalog is intercepted.
 		const added = new Set([`openrouter/${nextId}`, ...growthIds.map(id => `fixture/${id}`)]);
 		const catalogAtApproval = reviewCatalog(availableModels(h.ctx())).filter(key => !added.has(key));
-		writeFileSync(settings, JSON.stringify({ defaults: { approved, catalogAtApproval } }));
+		const sets = { night: { scout: { ...approved.reviewer, catalogAtApproval } } };
+		writeFileSync(settings, JSON.stringify({ defaults: { approved, catalogAtApproval, sets } }));
 		const refused = await h.launch("Do not start on changed terms", { model: undefined });
-		assert.match(refused.content[0].text, /MODEL_REVIEW_REQUIRED.*new upgrade candidate.*new models.*price increased.*Nothing started/);
-		const broad = await h.launch("Review the wider catalog", { model: undefined, role: "reviewer" });
-		assert.match(broad.content[0].text, /MODEL_REVIEW_REQUIRED.*6 new models.*catalog-e/);
-		assert.doesNotMatch(broad.content[0].text, /new upgrade candidate|price increased/);
+		assert.match(refused.content[0].text, /MODEL_REVIEW_REQUIRED.*new upgrade candidate.*price increased.*Nothing started/);
 		assert.equal(h.state().runs.size, 0);
+		for (const choice of [{ role: "reviewer" }, { role: "scout", set: "night" }]) {
+			api.script("Continue overnight", { text: "DONE" });
+			const result = await h.waitLaunch("Continue overnight", { ...choice, model: undefined });
+			assert.equal(result.details.status, "complete", result.content[0].text);
+			assert.equal(result.details.model, "fixture/fixture");
+		}
+		assert.doesNotMatch(refused.content[0].text, /new models/);
 		assert.equal(fetch.mock.calls.filter(c => String(c.arguments[0]).endsWith("/api/v1/models")).length, 1, "launch checked the catalog without a prior models call");
 
 		const report = await h.ctl("models");
 		assert.match(report.content[0].text, /scout: .*price increased/);
-		assert.match(report.content[0].text, /reviewer: 6 new models/);
+		assert.match(report.content[0].text, /NOTICES \(non-blocking\):[\s\S]*reviewer: 6 new models/);
+		assert.doesNotMatch(report.details.defaults.drift.join(" "), /new models/);
+		assert.deepEqual(report.details.defaults.newModelIds["night/scout"], [...growthIds, nextId]);
 		assert.deepEqual(report.details.defaults.newModelIds.reviewer, [...growthIds, nextId]);
 		assert.match(report.details.defaults.upgrades[0], /scout: openrouter\/fixture\/agent-1\.10-mini.*candidate \$2\/3\/M.*AA.*46/);
 		assert.doesNotMatch(report.details.defaults.upgrades.join(" "), /agent-2\.0|irrelevant/);
@@ -106,8 +114,8 @@ test("real Pi tools block new candidates, price drift, and catalog growth; reapp
 		assert.match(other.content[0].text, /saved as default/);
 		const afterOther = (await h.ctl("models")).details.defaults;
 		assert.deepEqual(afterOther.upgrades, report.details.defaults.upgrades, "another role's approval cannot erase the candidate");
-		assert.ok(afterOther.drift.some((d: string) => d.startsWith("scout: 6 new models")), "another role's approval cannot erase catalog drift");
-		assert.ok(afterOther.drift.every((d: string) => !d.startsWith("reviewer:")));
+		assert.ok(afterOther.notices.some((n: string) => n.startsWith("scout: 6 new models")), "another role's approval cannot erase catalog notices");
+		assert.ok(afterOther.notices.every((n: string) => !n.startsWith("reviewer:")));
 		const agreed = await h.ctl("approve", undefined, { role: "scout", model: `openrouter/${oldId}:off`, message: "Keep current after reviewing candidates and new rates" });
 		assert.match(agreed.content[0].text, /saved as default/);
 		const saved = JSON.parse(readFileSync(settings, "utf8")).defaults.approved.scout;
