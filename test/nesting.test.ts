@@ -2,7 +2,7 @@ import "./setup.ts"; // First: isolates this file from the real home even when r
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { deferred, provider, sandbox, harness, type Reply } from "./fixture.ts";
 import { DELEGATION_TOOLS, EVERY_TOOL, toolAllowlist, toolList } from "../src/roles.ts";
 
@@ -72,6 +72,7 @@ test("nested delegation follows the role's tools and is capped in depth (real SD
 			assert.equal(childRow.depth, 2);
 			assert.equal(childRow.parentRunId, result.details.id);
 			assert.equal(childRow.status, "complete");
+			assert.equal(dirname(childRow.sessionFile), dirname(parentRow.sessionFile), "nested runs reuse the parent's subsessions directory");
 			assert.deepEqual(childRow.tools.sort(), ["bash", "edit", "find", "grep", "ls", "read", "write"]);
 			assert.deepEqual(parentRow.tools.sort(), ["delegate", "delegate_ctl", "grep", "read"]);
 			assert.deepEqual(parentRow.droppedTools, []);

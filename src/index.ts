@@ -1,4 +1,4 @@
-import { realpathSync } from "node:fs";
+import { mkdirSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -803,6 +803,8 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 		if (release) void Promise.resolve().then(() => release()).catch(() => {});
 	}
 	async function attach(ctx: ExtensionContext) {
+		// Pi 1.10 defers mkdir until the first message. Both the owner and Path need a real directory at session_start.
+		if (!nesting && ctx.sessionManager.getSessionFile()) mkdirSync(ctx.sessionManager.getSessionDir(), { recursive: true, mode: 0o700 });
 		const path = ownerPath(ctx);
 		let existing = state.owners.get(path);
 		if (existing?.binding && existing.binding.pi !== pi) throw new Error("This parent already has an attached delegate runtime.");

@@ -5,9 +5,10 @@ import { createServer, type ServerResponse } from "node:http";
 import { createServer as createNetServer } from "node:net";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { once } from "node:events";
+import type { SessionManager } from "@earendil-works/pi-coding-agent";
 import { capturePi, deferred } from "./capture.ts";
 export { capturePi, deferred, fakePi, tempDir } from "./capture.ts";
 import { errorMessage, isRecord, textOf } from "../src/util/text.ts";
@@ -162,7 +163,7 @@ function uiContext(ui: { select?: (title: string, options: string[], opts?: { si
 	};
 }
 
-export async function harness(box: Sandbox, parent?: string, hooks: { beforeNotice?: (message: any) => void; register?: (pi: any) => void; flags?: Record<string, string>; tools?: string[]; projectTrusted?: boolean; extensions?: boolean; mcp?: boolean; ui?: { select?: (title: string, options: string[], opts?: { signal?: AbortSignal }) => Promise<string | undefined> } } = {}) {
+export async function harness(box: Sandbox, parent?: string | SessionManager, hooks: { beforeNotice?: (message: any) => void; register?: (pi: any) => void; flags?: Record<string, string>; tools?: string[]; projectTrusted?: boolean; extensions?: boolean; mcp?: boolean; ui?: { select?: (title: string, options: string[], opts?: { signal?: AbortSignal }) => Promise<string | undefined> } } = {}) {
 	// Import after isolation: Pi and the extension resolve configuration paths on first load.
 	process.env.HOME = box.root;
 	process.env.PI_CODING_AGENT_DIR = box.agentDir;
@@ -196,12 +197,13 @@ export async function harness(box: Sandbox, parent?: string, hooks: { beforeNoti
 		pi.on("session_start", (_event: any, context: any) => { ctx = context; });
 		hooks.register?.(pi);
 	};
-	let manager = parent ? sdk.SessionManager.open(parent) : sdk.SessionManager.create(box.cwd, join(box.root, "parents"));
 	if (!parent) {
-		mkdirSync(join(box.root, "parents"), { recursive: true });
-		writeFileSync(manager.getSessionFile()!, JSON.stringify(manager.getHeader()) + "\n");
-		manager = sdk.SessionManager.open(manager.getSessionFile()!);
+		const created = sdk.SessionManager.create(box.cwd, join(box.root, "parents"));
+		mkdirSync(created.getSessionDir(), { recursive: true });
+		parent = created.getSessionFile()!;
+		writeFileSync(parent, JSON.stringify(created.getHeader()) + "\n");
 	}
+	const manager = typeof parent === "string" ? sdk.SessionManager.open(parent, dirname(parent)) : parent;
 	const modelRuntime = await sdk.ModelRuntime.create({ authPath: join(box.agentDir, "auth.json"), modelsPath: join(box.agentDir, "models.json"), allowModelNetwork: false, refreshOnCreate: false });
 	const model = modelRuntime.getModel("fixture", "fixture"); assert(model);
 	const runtime = await sdk.createAgentSessionRuntime(async (options) => {

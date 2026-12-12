@@ -1,20 +1,26 @@
 import "./setup.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { existsSync, readFileSync, realpathSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { provider, sandbox, harness } from "./fixture.ts";
 
-test("human contribution promotes a Pi child; model steering does not promote", { timeout: 30000 }, async () => {
+for (const kind of ["default", "custom"]) test(`only human input promotes a child to its ${kind} session directory`, { timeout: 30000 }, async () => {
 	const api = await provider();
 	const box = sandbox(api.url);
-	const h = await harness(box);
+	const workspace = join(box.root, "workspace");
+	mkdirSync(workspace);
+	const custom = kind === "custom" ? join(box.root, "parents") : undefined;
+	const parent = SessionManager.create(box.cwd, custom);
+	mkdirSync(parent.getSessionDir(), { recursive: true });
+	const h = await harness(box, parent);
 	try {
 		api.script("Promotion seed", { text: "SEED-OK" });
-		const started = await h.waitLaunch("Promotion seed");
+		const started = await h.waitLaunch("Promotion seed", { cwd: workspace });
 		const run = h.state().runs.get(started.details.id);
 		const original = run.sessionFile as string;
-		assert.ok(original.startsWith(join(realpathSync(join(box.root, "parents")), "subsessions")), original);
+		assert.equal(dirname(original), join(realpathSync(custom ?? join(box.agentDir, "sessions")), "subsessions"));
 
 		api.script("Agent continuation", { text: "AGENT-OK" });
 		await h.ctl("steer", run.id, { message: "Agent continuation" });
@@ -29,7 +35,7 @@ test("human contribution promotes a Pi child; model steering does not promote", 
 		assert.equal(done.details.status, "complete", done.content[0].text);
 		assert.equal(done.details.output, "HUMAN-OK");
 		assert.notEqual(run.sessionFile, original);
-		assert.ok(run.sessionFile.startsWith(realpathSync(join(box.root, "parents")) + "/"), run.sessionFile);
+		assert.equal(dirname(run.sessionFile), realpathSync(custom ?? SessionManager.create(realpathSync(workspace)).getSessionDir()));
 		assert.equal(existsSync(original), false, "promotion removes the subsessions copy");
 		assert.match(readFileSync(run.sessionFile, "utf8"), /Human contribution/);
 		assert.equal(JSON.parse(readFileSync(run.recordPath, "utf8")).sessionFile, run.sessionFile);

@@ -677,7 +677,8 @@ function messagesOf(run: Run, source?: SessionManager): any[] {
 }
 function openTranscript(run: Run): SessionManager {
 	if (!run.sessionFile || !existsSync(run.sessionFile)) throw new Error(`${run.id}: saved transcript is missing; refusing to start a replacement.`);
-	const manager = SessionManager.open(run.sessionFile);
+	// Pi 1.10 otherwise uses the child's cwd default, bypassing the subsessions storage marker.
+	const manager = SessionManager.open(run.sessionFile, dirname(run.sessionFile));
 	if (manager.getSessionId() !== run.sessionId) throw new Error(`${run.id}: transcript identity does not match its saved configuration.`);
 	return manager;
 }
@@ -1945,6 +1946,7 @@ export class PiBackend implements DelegateBackend<"pi"> {
 		const manager = run.session?.sessionManager;
 		if (manager && manager.getSessionId() !== run.sessionId) throw new Error(`${run.id}: cannot promote a transcript with a different session identity.`);
 
+		mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
 		const extension = extname(source) || ".jsonl";
 		const stem = basename(source, extname(source));
 		let target = join(sessionDir, basename(source));
@@ -2106,7 +2108,7 @@ export class PiBackend implements DelegateBackend<"pi"> {
 		// Pi normally defers the first disk write until an assistant replies. Establish its own
 		// header now so a crash before the first response still leaves a resumable identity.
 		writeFileSync(sessionFile, `${JSON.stringify(created.getHeader())}\n`, { flag: "wx", mode: 0o600 });
-		const manager = SessionManager.open(sessionFile);
+		const manager = SessionManager.open(sessionFile, dir);
 		const id = newId(spec.role);
 		const run: Run = {
 			...fields,
