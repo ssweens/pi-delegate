@@ -95,7 +95,7 @@ async function checkPinboard(mode: string) {
 	await command("/fixture-pinboard");
 	await expect(/PIN-QUESTION: which artifact\?/);
 	save(`${mode}-pinboard-widget`);
-	text("\x1b[107;6u"); await expect(/Pins · 1 open · 1 awaiting · \? PIN-QUESTION/);
+	text("\x1b[107;6u"); await expect(/Pins · 1 to answer · \? PIN-QUESTION/);
 	save(`${mode}-pinboard-compact`);
 	text("\x1b[107;6u");
 	await command("/fixture-activity");
@@ -132,12 +132,12 @@ async function checkPinboard(mode: string) {
 	}
 	assert.equal(view?.details.state.pins[0]?.status, "closed");
 	await command("/fixture-activity"); text("\x1b[106;6u"); await expect(/F5 Activity/); key("2");
-	await expect(/PIN-QUESTION: which artifact\? · closed/);
+	await expect(/✓ PIN-QUESTION: which artifact\? +done/);
 	save(`${mode}-pinboard-closed`);
 	key("Escape"); await expect(/FIXTURE-READY/); key("C-u");
 	// Cadence: a pin left open earns one note on the 10th user prompt after it was last touched, attached to
 	// that prompt as a non-system message, and none on the next prompt.
-	await command("/fixture-pinboard"); await expect(/Pins · 1 open/);
+	await command("/fixture-pinboard"); await expect(/Pins · 1 to answer/);
 	const stale = readFileSync(join(box.root, "trace.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line)).findLast((event: any) => event.event === "pinboard-add")!.details.state.pins.at(-1);
 	for (let i = 1; i <= QUIET_TURNS + 1; i++) {
 		const prompt = `STALE-PROMPT-${i}`, start = api.requests.length;

@@ -7,7 +7,7 @@ import { renderTodoOverviewLines, renderTodoSectionLines } from "../todo-render.
 import type { TodoState } from "../todo.js";
 import { COMPACT_KEY, FOCUS_KEY, momSectionLines, type PanelView } from "./panel.ts";
 import { agentListHint, chordLabel, hint, joinHints } from "./hints.ts";
-import { cut, fit, fitPad } from "./text.ts";
+import { cut, fit, fitPad, padTo, selectedRow } from "./text.ts";
 import { SPIN_MS, spinning } from "./trail-view.ts";
 import type { SettingsRow } from "./settings-panel.ts";
 import { type Job, type Request, type Snapshot, scheduleLabel, runLimit, exhausted, HARD_MAX_RUNS } from "../spur/scheduler.ts";
@@ -113,6 +113,87 @@ function renderSpurSectionLines(jobs: Job[], theme: Theme, width: number, compac
   const shown = jobRows(jobs.slice(0, WIDGET_JOBS), theme, Math.max(1, width - 4));
   const more = jobs.length - WIDGET_JOBS;
   return [heading, ...shown, ...(more > 0 ? [theme.fg("muted", `  … ${more} more in Activity · Schedules`)] : [])];
+}
+
+const WIDGET_PINS = 3;
+
+const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim();
+/** The longest run of `chars` from the start (or the end, `fromEnd`) that fits in `width` columns. Pin text is plain: the tool rejects control characters. */
+function takeWidth(text: string, width: number, fromEnd = false): string {
+	const chars = [...text];
+	if (fromEnd) chars.reverse();
+	let taken = "", used = 0;
+	for (const char of chars) {
+		used += visibleWidth(char);
+		if (used > width) break;
+		taken = fromEnd ? char + taken : taken + char;
+	}
+	return taken;
+}
+/** Prose cut to `width` with `…`, no space stranded before it. */
+const fitProse = (text: string, width: number): string => visibleWidth(text) <= width ? text : width > 0 ? `${takeWidth(text, width - 1).trimEnd()}…` : "";
+/** A path or URL cut from the front, so it keeps its file name: `…/reports/run.diff`. */
+const fitTail = (text: string, width: number): string => visibleWidth(text) <= width ? text : width > 0 ? `…${takeWidth(text, width - 1, true)}` : "";
+/** How long ago, in one short token: `now`, `4m`, `2h`, `3d`. */
+function pinAge(at: number, now: number): string {
+	const minutes = Math.floor(Math.max(0, now - at) / 60_000);
+	if (minutes < 1) return "now";
+	if (minutes < 60) return `${minutes}m`;
+	const hours = Math.floor(minutes / 60);
+	return hours < 48 ? `${hours}h` : `${Math.floor(hours / 24)}d`;
+}
+
+/** What a pin asks of the person, as its glyph and colour: a question waits on them, a resource is there to look at. */
+function pinMark(pin: Pin): { glyph: string; color: "warning" | "accent" | "dim" } {
+	if (pin.status === "closed") return { glyph: "✓", color: "dim" };
+	return pin.kind === "question" ? { glyph: "?", color: "warning" } : { glyph: "↗", color: "accent" };
+}
+
+/** Columns left for a pin's title in a row of `width`: glyph and space on the left, the age column on the right. */
+const titleRoom = (width: number, age: string) => Math.max(1, width - 2 - (age.length + 2));
+
+/**
+ * One pin in one row, built like an Agents row: coloured glyph, bold title, the target's file name in dim when there
+ * is room, and the age right-aligned. A closed pin is dim throughout.
+ */
+function pinRow(pin: Pin, theme: Theme, width: number, now: number): string {
+	const { glyph, color } = pinMark(pin), closed = pin.status === "closed";
+	const age = closed ? "done" : pinAge(pin.createdAt, now);
+	const room = titleRoom(width, age);
+	const title = fitProse(oneLine(pin.title), room);
+	const spare = room - visibleWidth(title) - 2;
+	const file = pin.target && spare >= 8 ? fitTail(basename(pin.target.replace(/\/+$/, "")) || pin.target, spare) : "";
+	const left = `${theme.fg(color, glyph)} ${closed ? theme.fg("dim", title) : theme.bold(title)}${file ? theme.fg("dim", `  ${file}`) : ""}`;
+	return padTo(left, width - age.length) + theme.fg("dim", age);
+}
+
+/** The Pins header: what is waiting on the person first, in warning colour; what is there to review; then closed. */
+function pinHeading(pins: readonly Pin[], theme: Theme, withClosed: boolean): string {
+	const open = pins.filter(pin => pin.status === "open");
+	const questions = open.filter(pin => pin.kind === "question").length, resources = open.length - questions;
+	const closed = pins.length - open.length;
+	const sep = theme.fg("muted", " · ");
+	const parts = [
+		questions ? theme.fg("warning", `${questions} to answer`) : "",
+		resources ? theme.fg("muted", `${resources} to review`) : "",
+		withClosed && closed ? theme.fg("dim", `${closed} closed`) : "",
+	].filter(Boolean);
+	return theme.bold(theme.fg("accent", "Pins")) + (parts.length ? sep + parts.join(sep) : theme.fg("muted", " · none open"));
+}
+
+/** The selected pin's body for the Pins tab: its full title only when the row cut it, its detail, and its target. */
+function pinDetailLines(pin: Pin, theme: Theme, width: number, titleCut: boolean): string[] {
+	const lines: string[] = [];
+	if (titleCut) lines.push(...wrapTextWithAnsi(theme.bold(pin.title), width));
+	if (pin.detail) for (const paragraph of pin.detail.split("\n")) lines.push(...(paragraph.trim() ? wrapTextWithAnsi(paragraph, width) : [""]));
+	if (pin.target) {
+		const name = basename(pin.target.replace(/\/+$/, "")), dir = name ? pin.target.slice(0, pin.target.lastIndexOf(name)) : pin.target;
+		const styled = theme.fg("dim", dir) + theme.fg("accent", name);
+		if (lines.length) lines.push("");
+		// A path has no spaces to wrap at: wrap it alone and hang the glyph, so the glyph never ends up on a line by itself.
+		lines.push(...wrapTextWithAnsi(styled, Math.max(1, width - 2)).map((part, index) => `${index ? "  " : `${theme.fg("accent", "↗")} `}${part}`));
+	}
+	return lines;
 }
 
 /** Path's settings panel, built for a submenu: `close` returns to the panel that opened it. Undefined until it is connected. */
@@ -293,7 +374,10 @@ export class ActivityCoordinator {
 
 	activityHints(): string {
 		const tabs = "←/→ or 1–8 tabs";
-		if (this.view === "Pins") return joinHints(tabs, this.pins.length > 0 && "↑↓ select", this.pins.some(pin => pin.target) && "Enter/C copy target");
+		if (this.view === "Pins") {
+			const selected = this.pinRows().find(pin => pin.id === this.selectedPinId);
+			return joinHints(tabs, this.pins.length > 1 && "↑↓ select", selected?.target && "Enter/C copy path", selected?.kind === "question" && selected.status === "open" && "answer in chat");
+		}
 		if (this.view !== "Schedules") return tabs;
 		const any = this.spur.jobs.length > 0;
 		return joinHints(tabs, any && "↑↓ select", any && "P pause/resume", any && "N run now", any && "D remove", this.spur.paused ? "G resume all" : "G pause all");
@@ -311,33 +395,38 @@ export class ActivityCoordinator {
 		return this.pins.map((pin, index) => ({ pin, index })).sort((a, b) => rank(a.pin) - rank(b.pin) || a.index - b.index).map(row => row.pin);
 	}
 
+	/**
+	 * The widget: a header, then one row per open pin (at most WIDGET_PINS). The Pins tab: every pin one row per pin,
+	 * the selected row highlighted, a rule, then that pin's body. Every row is cut to `width`; only the body wraps.
+	 */
 	private pinLines(theme: Theme, width: number, detailed = false, compact = false): string[] {
-		const rows = this.pinRows(), open = rows.filter(pin => pin.status === "open"), questions = open.filter(pin => pin.kind === "question");
+		const rows = this.pinRows(), open = rows.filter(pin => pin.status === "open"), now = Date.now();
 		if (!detailed && !open.length) return [];
-		const first = open[0];
-		const summary = `${open.length} open${questions.length ? ` · ${questions.length} awaiting` : ""}`;
-		const heading = theme.bold(theme.fg("accent", "Pins")) + theme.fg("muted", ` · ${summary}${first ? ` · ${first.kind === "question" ? "? " : "↗ "}${first.title}` : ""}`);
-		if (compact) return [heading];
-		const lines = wrapTextWithAnsi(heading, width);
+		const heading = pinHeading(rows, theme, detailed);
+		if (compact) {
+			// One line beside the other sections: the header, and the first pin waiting on the person.
+			const first = open[0];
+			return [heading + (first ? theme.fg("muted", " · ") + theme.fg(pinMark(first).color, `${pinMark(first).glyph} ${oneLine(first.title)}`) : "")];
+		}
+		const lines = [fit(heading, width)];
 		if (!detailed) {
-			for (const pin of open) lines.push(...this.pinRowLines(pin, theme, width, false));
+			for (const pin of open.slice(0, WIDGET_PINS)) lines.push(`  ${pinRow(pin, theme, Math.max(1, width - 2), now)}`);
+			if (open.length > WIDGET_PINS) lines.push(theme.fg("dim", fit(`  … ${open.length - WIDGET_PINS} more · ${chordLabel(FOCUS_KEY)}`, width)));
 			return lines;
 		}
-		if (!rows.length) lines.push(theme.fg("muted", "No pinned questions or resources."));
-		for (const pin of rows) lines.push(...this.pinRowLines(pin, theme, width, pin.id === this.selectedPinId));
-		if (rows.length) lines.push("", ...wrapTextWithAnsi(theme.fg("muted", "Answer questions in chat; the agent closes pins after addressing them. Enter/C copies a target."), width));
-		if (this.pinNotice) lines.push("", ...wrapTextWithAnsi(theme.fg("accent", this.pinNotice), width));
-		return lines;
-	}
-
-	private pinRowLines(pin: Pin, theme: Theme, width: number, selected: boolean): string[] {
-		const marker = pin.status === "open" ? pin.kind === "question" ? "?" : "↗" : "–";
-		const label = `${selected ? "›" : " "} ${marker} ${pin.title}${pin.status === "closed" ? " · closed" : ""}`;
-		const style = selected ? theme.bold(theme.fg("accent", label)) : pin.status === "open" ? theme.fg("text", label) : theme.fg("muted", label);
-		const lines = wrapTextWithAnsi(style, width);
-		for (const [prefix, value] of [["  ", pin.detail], ["  Target: ", pin.target]] as const) {
-			if (value) lines.push(...wrapTextWithAnsi(value, Math.max(1, width - prefix.length)).map(part => `${prefix}${part}`));
+		if (!rows.length) return [...lines, "", theme.fg("muted", "Nothing pinned.")];
+		lines.push("");
+		for (const pin of rows) {
+			const row = pinRow(pin, theme, Math.max(1, width - 2), now);
+			lines.push(pin.id === this.selectedPinId ? selectedRow(theme, `${theme.fg("accent", "›")} ${row}`, width) : `  ${row}`);
 		}
+		const selected = rows.find(pin => pin.id === this.selectedPinId);
+		if (selected) {
+			const age = selected.status === "closed" ? "done" : pinAge(selected.createdAt, now);
+			const body = pinDetailLines(selected, theme, width, visibleWidth(oneLine(selected.title)) > titleRoom(width - 2, age));
+			if (body.length) lines.push(theme.fg("borderMuted", "─".repeat(width)), ...body);
+		}
+		if (this.pinNotice) lines.push("", ...wrapTextWithAnsi(theme.fg("accent", this.pinNotice), width));
 		return lines;
 	}
 

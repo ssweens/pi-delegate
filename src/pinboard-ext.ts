@@ -16,9 +16,9 @@ const PARAMS = Type.Object({
 	op: Type.Union([Type.Literal("add"), Type.Literal("update"), Type.Literal("close"), Type.Literal("remove"), Type.Literal("view")]),
 	id: Type.Optional(Type.String({ minLength: 1, maxLength: 120, description: "Pin id returned by add or view." })),
 	kind: Type.Optional(Type.Union([Type.Literal("question"), Type.Literal("resource")])),
-	title: Type.Optional(Type.String({ minLength: 1, maxLength: 240, description: "Short question or resource label." })),
-	detail: Type.Optional(Type.String({ maxLength: 2000, description: "Context, review instructions, or the question to answer." })),
-	target: Type.Optional(Type.String({ maxLength: 2000, description: "Artifact URL or file path." })),
+	title: Type.Optional(Type.String({ minLength: 1, maxLength: 240, description: "One-line label, ideally under 60 characters: the question itself, or what to review. Activity shows it as a single row." })),
+	detail: Type.Optional(Type.String({ maxLength: 2000, description: "Shown only when the user selects the pin. Keep it brief; put each option or list item on its own line." })),
+	target: Type.Optional(Type.String({ maxLength: 2000, description: "One artifact URL or file path; Activity shows its file name and copies it on Enter." })),
 }, { additionalProperties: false });
 type PinboardParams = Static<typeof PARAMS>;
 

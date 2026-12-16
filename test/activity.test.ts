@@ -168,10 +168,11 @@ test("Scheduled and Pins rows fit inside the widget frame instead of wrapping", 
 	{
 	}
 	coordinator.setSpur({ version: 1, paused: false, jobs: [] });
-	coordinator.setPins([{ id: "pin-1", kind: "question", title: `Which ${"long ".repeat(30)}artifact?`, status: "open", createdAt: 1, updatedAt: 1 }]);
+	coordinator.setPins([{ id: "pin-1", kind: "question", title: `Which ${"long ".repeat(30)}artifact?`, status: "open", createdAt: Date.now(), updatedAt: 1 }]);
 	const pinned: string[] = widget.render(60);
 	assert.ok(pinned.every(line => visibleWidth(line) <= 60));
-	assert.ok(pinned.filter(line => line.startsWith("│")).every(line => line.endsWith("│")), "pin rows wrap inside the frame");
+	assert.equal(pinned.length, 4, `frame, heading, one cut pin row, legend: ${pinned.join("\n")}`);
+	assert.match(pinned[2]!, /^│ {3}\? Which long long .*long… +now │$/, "a long title is cut to one row, not wrapped");
 	coordinator.dispose();
 });
 
