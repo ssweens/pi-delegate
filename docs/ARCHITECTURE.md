@@ -25,6 +25,7 @@ The Coordinator is internal. Callers use `delegate`/`delegate_ctl`, and the back
 |---|---|
 | `delegate backend:"acp"` | `spawn`, then `send` when there is a `task` |
 | `delegate_ctl steer` | `send` on the same worker (after `resume` when the run is parked) |
+| `delegate_ctl renew` | `renew` for the active request ID. Extends the deadline without a new `send`. |
 | `delegate_ctl wait` | `wait`. A wait deadline never cancels work. |
 | `delegate_ctl status`, `result` | `status`, `result` |
 | `delegate_ctl cancel` | `cancel` of a turn this run started |
@@ -44,7 +45,7 @@ The Coordinator reports origin, native identity and model choices when opened or
 
 `prompt` is required; the backend passes `task` or the steer `message`. An optional `model` is checked against the native or maintained catalog and selected before the turn through ACP's model control; unavailable IDs and provider selection failures fail explicitly. The selected `requestedModel` is kept in request provenance. `send` is accepted only for an idle worker and starts exactly one prompt turn. A later `send` after terminal completion continues the same persistent session. A second prompt is never submitted while a turn is active.
 
-The Coordinator starts ACPX turns with timeout `0` and runs the turn deadline itself. On a created session's deadline it records `timed_out` (`TURN_TIMEOUT`), gates late output, attempts cooperative cancellation, closes the stream and runtime within bounded grace, and marks the worker failed and unusable until closed. On an opened session the deadline only stops local observation; the native turn keeps running.
+The Coordinator starts ACPX turns with timeout `0` and runs the turn deadline itself. Queued native turns, active turns and retries share the request’s `deadlineAt`. Renewal moves that deadline later. The timer checks it again before taking action. On a created session's deadline it records `timed_out` (`TURN_TIMEOUT`), gates late output, marks the worker failed, requests cooperative cancellation, then closes the stream and runtime without discarding the session. An explicit `steer` waits up to the cancellation grace for release before reconnecting through the owned resume path. It never reuses the failed worker or replays the timed-out request. On an opened session the deadline only stops local observation; the native turn keeps running.
 
 Created-worker prompts are decorated with the worker contract plus the role and acceptance contracts for the profile's `kind` (oracle, finder, worker, or `free`, the default for direct workers). Opened sessions receive the exact prompt, including surrounding whitespace, and never retry or apply stall or turn-budget cancellation.
 

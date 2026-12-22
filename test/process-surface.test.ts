@@ -77,7 +77,7 @@ test("process tools: output, waits, notifications, cancel, reload and owner exit
 			assert.ok(v.outputFile.startsWith(join(realpathSync(join(box.root, "parents")), "subsessions")), v.outputFile);
 			assert.match(v.id, /^process-/); assert.equal(v.status, "running"); assert.equal(typeof v.pid, "number");
 			assert.match(launch.content[0].text, /PID: .*\noutputFile:/);
-			for (const action of ["steer", "close", "models"]) {
+			for (const action of ["steer", "renew", "close", "models"]) {
 				const result = await h.ctl(action, v.id, { message: "no replay" });
 				assert.equal(result.details.error.code, "ACTION_UNSUPPORTED");
 				assert.match(result.content[0].text, /one-shot process/);

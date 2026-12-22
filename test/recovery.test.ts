@@ -5,7 +5,38 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
-import { provider, sandbox, type Sandbox } from "./fixture.ts";
+import { createCodemodeExtension } from "@earendil-works/pi-coding-agent";
+import { harness, provider, sandbox, type Sandbox } from "./fixture.ts";
+
+test("a codemode wait carries settled receipts through a filtered script result and parent restart", { timeout: 20_000 }, async () => {
+	const api = await provider(), box = sandbox(api.url);
+	const hooks = { tools: ["delegate", "delegate_ctl", "codemode"], register(pi: any) { createCodemodeExtension({ models: false })(pi); } };
+	let h = await harness(box, undefined, hooks);
+	try {
+		api.script("Join in a script", { tool: { name: "codemode", arguments: { code: `
+			const launch = await tools.delegate({role:"scout",task:"Inner work",model:"fixture/fixture:off"});
+			const runId = launch.match(/scout-[a-f0-9-]+/)[0];
+			const result = await tools.delegate_ctl({action:"wait",runId});
+			return result.includes("INNER-DONE");
+		` } } }, { text: "ACK" });
+		api.script("Inner work", { text: "INNER-DONE" });
+		api.onUnscripted(() => ({ text: "UNEXPECTED" }));
+		await h.runtime.session.prompt("Join in a script");
+		const msg = h.ctx().sessionManager.getEntries().find((entry: any) => entry.message?.toolName === "codemode").message;
+		assert.equal(msg.isError, false);
+		assert.equal(msg.details.calls.length, 2, "the original trace is intact");
+		const [run] = h.state().runs.values();
+		assert.deepEqual(msg.details.piDelegateReceipts, [{ id: run.id, segment: 1, completionReceipt: true }]);
+		assert.equal(run.acknowledged, true);
+		const parent = h.parent;
+		await h.runtime.dispose();
+		h = await harness(box, parent, hooks);
+		await h.runtime.session.agent.waitForIdle();
+		assert.deepEqual(h.notices, []);
+		assert.equal(h.state().runs.get(run.id).acknowledged, true);
+		assert.equal(api.requests.length, 3, "no restart turn for either parent or child");
+	} finally { await h.runtime.dispose(); await api.close(); rmSync(box.root, { recursive: true, force: true }); }
+});
 
 async function run(box: Sandbox, mode: string) {
 	const child = spawn(process.execPath, ["--import", "tsx", "test/recovery-worker.ts", box.root, mode, box.agentDir], { env: box.env, stdio: ["ignore", "pipe", "pipe"], timeout: 30000, killSignal: "SIGKILL" });

@@ -33,9 +33,9 @@ const KEY = Symbol.for("@ssweens/pi-delegate/process-runs/1");
 const globals = globalThis as typeof globalThis & { [KEY]?: Map<string, Run> };
 const runs = globals[KEY] ??= new Map<string, Run>();
 const LIMIT = 64 * 1024;
-const unsupported = { supported: false as const, reason: "A one-shot process has no session to open, steer or close; use cancel to stop it." };
+const unsupported = { supported: false as const, reason: "A one-shot process has no session to open, steer, renew or close; use cancel to stop it." };
 const capabilities: ProcessCapabilities = {
-	backend: "process", create: { supported: true }, open: unsupported, steer: unsupported, close: unsupported,
+	backend: "process", create: { supported: true }, open: unsupported, steer: unsupported, renew: unsupported, close: unsupported,
 	wait: { supported: true }, result: { supported: true }, status: { supported: true }, cancel: { supported: true, scope: "run" },
 };
 function view(run: Run): ProcessRunView {

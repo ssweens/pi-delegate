@@ -6,7 +6,7 @@ This is the operating manual for a parent Pi that runs ACP agents through `deleg
 
 Delegate only when independent context, parallelism, a specific external agent, or adversarial review is worth the coordination cost. Keep small local edits in the parent. Give each run one decision-shaped assignment with its scope, evidence, constraints, verification and return shape. An ACP agent never sees your conversation, so the brief must stand alone.
 
-Keep briefs small, one deliverable per run. Set `firstDeliverableMin` on every writer (10-15 for a one-commit unit; default 25% of the budget, at least 6 and at most 15 minutes); the launch reply shows `first deliverable due HH:MM`. `no-artifact` means a writer with no files once that deadline passes; `browsing` means 25 tool calls in a row with no edit after its first edit or the deadline. Do not run timed check-in prompts or cron jobs over child transcripts: the watchdog pushes alerts only on exceptions, so end your turn and let the alert or completion wake you, and read `delegate_ctl status` for the board. A blocking `wait` also holds messages from peer sessions (intercom) and other extensions until it returns. When a brief would say to read a big file, give the facts instead. For a run with a budget over 30 minutes the brief also carries `FIRST DELIVERABLE`, `STOP WHEN` and `KNOWN FACTS` (what you already established, so the agent does not rediscover it). Read `delegate_ctl status` for one verdict per run (`moving`, `slow`, `silent`, `retrying`, `looping`, `no-artifact`, `browsing`) and act on exceptions only. Extend a budget only on a `moving` verdict or an `EXTEND: <minutes> <reason>` request, with `delegate_ctl steer timeoutMs=<milliseconds from now>`. The [delegation skill](../skills/delegation/SKILL.md#watching-a-long-run) has the verdict actions: steer once (`interrupt: true` in a long think), then cancel and relaunch smaller.
+Keep briefs small, one deliverable per run. Set `firstDeliverableMin` on every writer (10-15 for a one-commit unit; default 25% of the budget, at least 6 and at most 15 minutes); the launch reply shows `first deliverable due HH:MM`. `no-artifact` means a writer with no files once that deadline passes; `browsing` means 25 tool calls in a row with no edit after its first edit or the deadline. Do not run timed check-in prompts or cron jobs over child transcripts: the watchdog pushes alerts only on exceptions, so end your turn and let the alert or completion wake you, and read `delegate_ctl status` for the board. A blocking `wait` also holds messages from peer sessions (intercom) and other extensions until it returns. When a brief would say to read a big file, give the facts instead. For a run with a budget over 30 minutes the brief also carries `FIRST DELIVERABLE`, `STOP WHEN` and `KNOWN FACTS` (what you already established, so the agent does not rediscover it). Read `delegate_ctl status` for one verdict per run (`moving`, `slow`, `silent`, `retrying`, `looping`, `no-artifact`, `browsing`) and act on exceptions only. Extend a budget only after checking progress. Use `renew` for time alone; `steer` sends a new ACP turn. The [delegation skill](../skills/delegation/SKILL.md#watching-a-long-run) has the verdict actions: steer once (`interrupt: true` in a long think), then cancel and relaunch smaller.
 
 ## 2. Tool calls
 
@@ -42,6 +42,8 @@ Send a later turn with steer. The current turn must be finished or cancelled fir
 ```
 
 Steer may pass `timeoutMs` for that turn, and `model` on a created session only. On an opened session your text goes in exactly as written and is never retried. Selection uses the native ACP model control when advertised, otherwise the agent's supported legacy control; a provider rejection is surfaced, never hidden.
+
+Agent turns default to 15 minutes. Each grant is at most one hour (3,600,000 ms). For grants of 30 minutes or more, expect a reminder with about 10 minutes left. Check progress. If work needs more time, call `delegate_ctl {"action":"renew","runId":"<run id>"}` for an hour from now, or pass a shorter `timeoutMs`. Renewal must move the deadline later. It keeps the same request, including while queued, and never resends the prompt. On an opened session, this extends only local observation.
 
 Wait and read results:
 
@@ -93,7 +95,7 @@ Workers inspecting web pages, issues, logs, repositories or generated files must
 
 ### Turn timed out
 
-On a created session the run is now unusable. Read `result`, record the timeout and partial evidence, then `close` the run before starting a new one. On an opened session the timeout only ended your wait; the native turn keeps going.
+On a created session the turn stopped. Read `result` and check partial work before continuing. Call `steer` with the same run ID, the remaining work and a fresh `timeoutMs`. It resumes the original session and sends only the new message. If the adapter cannot resume it, `RUN_NOT_RESUMABLE` leaves the report readable without starting a new session. On an opened session the timeout only ended your wait; the native turn keeps going.
 
 ### Cancelled
 

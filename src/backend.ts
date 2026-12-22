@@ -142,7 +142,7 @@ export interface CloseRequest {
 // ---------------------------------------------------------------------------------------------
 // Capabilities
 
-export const LIFECYCLE_ACTIONS = ["create", "open", "steer", "wait", "result", "status", "cancel", "close"] as const;
+export const LIFECYCLE_ACTIONS = ["create", "open", "steer", "renew", "wait", "result", "status", "cancel", "close"] as const;
 export type LifecycleAction = (typeof LIFECYCLE_ACTIONS)[number];
 
 export type Unsupported = { supported: false; reason: string };
@@ -158,6 +158,7 @@ export interface BackendCapabilities {
 	create: Capability;
 	open: Capability;
 	steer: Capability;
+	renew: Capability;
 	wait: Capability;
 	result: Capability;
 	status: Capability;
@@ -170,6 +171,7 @@ export const PI_CAPABILITIES: Readonly<BackendCapabilities> = {
 	create: { supported: true },
 	open: { supported: false, reason: "pi runs are in-process children; there is no external session to open by sessionId" },
 	steer: { supported: true, note: "queued into a running child, or resumes a finished one in the background" },
+	renew: { supported: true },
 	wait: { supported: true },
 	result: { supported: true },
 	status: { supported: true },
@@ -194,6 +196,7 @@ export function acpCapabilities(run: { origin: SessionOrigin; agent: string }): 
 		steer: opened
 			? { supported: true, note: "native send, undecorated, never retried; a parked run first reopens the same native ID" }
 			: { supported: true, note: "next turn on the same ACP session; a parked run is first resumed, which fails RUN_NOT_RESUMABLE unless the adapter supports session/resume or session/load" },
+		renew: { supported: true },
 		wait: { supported: true },
 		result: { supported: true },
 		status: { supported: true },
@@ -214,7 +217,7 @@ export type Delivery = NonNullable<RequestRecord["delivery"]>;
 /** One provider request, which is one ACP turn. A projection of the Coordinator's RequestRecord. */
 export type AcpTurnView = { requestId: RequestRecord["id"]; delivery: Delivery } & Pick<
 	RequestRecord,
-	"status" | "providerOutcome" | "startedAt" | "finishedAt" | "truncated" | "failure" | "stopReason" | "usage" | "requestedModel"
+	"status" | "providerOutcome" | "startedAt" | "deadlineAt" | "finishedAt" | "truncated" | "failure" | "stopReason" | "usage" | "requestedModel"
 >;
 
 /** Where an ACP run's session lives. None of these IDs is the delegate run ID. */
@@ -383,6 +386,8 @@ export interface DelegateBackend<B extends BackendName = BackendName> {
 	start(input: StartInputFor<B>, signal?: AbortSignal): Promise<RunViewFor<B>>;
 	/** Send the next turn on the same run. */
 	steer(runId: string, input: SteerRequest): Promise<RunViewFor<B>>;
+	/** Move the active deadline later without sending a prompt. Returns the new wall-clock deadline. */
+	renew(runId: string, timeoutMs: number): Promise<number>;
 	/** Join runs. Never cancels them, including on timeout or abort. */
 	wait(request: WaitRequest, signal?: AbortSignal): Promise<WaitOutcome<RunViewFor<B>>>;
 	/** The current report without waiting. */
@@ -438,15 +443,31 @@ function piModelOnAcp(agent: string | undefined, model: string): { ok: false; er
 export const acpAgentName = (agent: string): string => agent.trim().toLowerCase();
 const isOneOf = <T extends string>(values: readonly T[], value: unknown): value is T => typeof value === "string" && (values as readonly string[]).includes(value);
 
-function commonFields(raw: Record<string, unknown>): Validated<CommonStartInput> {
+export const MAX_AGENT_TIMEOUT_MS = 60 * 60_000;
+
+/** A grant is time from now, not the total time the agent has worked. */
+export function validateTimeout(value: unknown, backend: BackendName): Validated<number> {
+	if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return fail("INPUT_INVALID", "timeoutMs must be a positive number", "timeoutMs");
+	if (backend !== "process" && value > MAX_AGENT_TIMEOUT_MS)
+		return fail("INPUT_INVALID", `timeoutMs is at most ${MAX_AGENT_TIMEOUT_MS} (1 hour) per agent grant. For longer work, use delegate_ctl renew before expiry.`, "timeoutMs");
+	return { ok: true, value };
+}
+
+/** Long grants get one parent reminder, ahead of the child's wrap-up. */
+export function renewalDue(grantMs: number, endsAt: number, warnedUntil: number | undefined, now: number): boolean {
+	return grantMs >= 30 * 60_000 && endsAt !== warnedUntil && now < endsAt && endsAt - now <= 10 * 60_000;
+}
+
+function commonFields(raw: Record<string, unknown>, backend: BackendName): Validated<CommonStartInput> {
 	const out: CommonStartInput = {};
 	if (raw.cwd !== undefined) {
 		if (!isNonEmptyString(raw.cwd)) return fail("INPUT_INVALID", "cwd must be a non-empty string", "cwd");
 		out.cwd = raw.cwd;
 	}
 	if (raw.timeoutMs !== undefined) {
-		if (typeof raw.timeoutMs !== "number" || !Number.isFinite(raw.timeoutMs) || raw.timeoutMs <= 0) return fail("INPUT_INVALID", "timeoutMs must be a positive number", "timeoutMs");
-		out.timeoutMs = raw.timeoutMs;
+		const timeout = validateTimeout(raw.timeoutMs, backend);
+		if (!timeout.ok) return timeout;
+		out.timeoutMs = timeout.value;
 	}
 	if (raw.sync !== undefined) return fail("INPUT_INVALID", "delegate always launches in the background; remove sync", "sync");
 	if (raw.reason !== undefined) {
@@ -482,7 +503,7 @@ export function selectBackend(raw: Record<string, unknown>): Validated<BackendNa
 export function validateStartInput(raw: Record<string, unknown>): Validated<StartInput> {
 	const backend = selectBackend(raw);
 	if (!backend.ok) return backend;
-	const common = commonFields(raw);
+	const common = commonFields(raw, backend.value);
 	if (!common.ok) return common;
 
 	if (backend.value === "process") {
@@ -646,8 +667,9 @@ export function validateSteer(run: { backend: BackendName; origin?: SessionOrigi
 		value.model = raw.model;
 	}
 	if (raw.timeoutMs !== undefined) {
-		if (typeof raw.timeoutMs !== "number" || !Number.isFinite(raw.timeoutMs) || raw.timeoutMs <= 0) return fail("INPUT_INVALID", "timeoutMs must be a positive number", "timeoutMs");
-		value.timeoutMs = raw.timeoutMs;
+		const timeout = validateTimeout(raw.timeoutMs, run.backend);
+		if (!timeout.ok) return timeout;
+		value.timeoutMs = timeout.value;
 	}
 	return { ok: true, value };
 }
@@ -675,6 +697,7 @@ export function checkClose(capabilities: BackendCapabilities, request: CloseRequ
 export function turnView(record: RequestRecord): AcpTurnView {
 	const view: AcpTurnView = { requestId: record.id, delivery: record.delivery ?? "unknown", status: record.status, startedAt: record.startedAt, truncated: record.truncated };
 	if (record.providerOutcome !== undefined) view.providerOutcome = record.providerOutcome;
+	if (record.deadlineAt !== undefined) view.deadlineAt = record.deadlineAt;
 	if (record.finishedAt !== undefined) view.finishedAt = record.finishedAt;
 	if (record.failure !== undefined) view.failure = record.failure;
 	if (record.stopReason !== undefined) view.stopReason = record.stopReason;

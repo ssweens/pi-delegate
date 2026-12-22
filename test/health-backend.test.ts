@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mock, test } from "node:test";
 import { RunCompletion } from "../src/completion.ts";
 import { SILENT_MS, SLOW_TURN_MS, WRAP_UP_MIN_MS } from "../src/health.ts";
-import { armTimeout, healthAlert, inFlight, notify, redeliver, type Run, runs, salvage, state, trackProgress, wrapUpMessage } from "../src/pi-backend.ts";
+import { acknowledgeCodemode, armTimeout, healthAlert, inFlight, notify, redeliver, type Run, runs, salvage, segmentDuration, state, trackProgress, wrapUpMessage } from "../src/pi-backend.ts";
 
 /** A bound owner whose notices land in `sent`, and a running run it owns with a session that records steers. */
 function fixture(id: string) {
@@ -149,6 +149,35 @@ test("the watchdog interval finds running runs and stops when none is left", (t)
 	assert.equal(sent.filter((m) => m.details.kind === "watchdog").length, 1);
 	run.status = "complete";
 	mock.timers.tick(30_000); // Nothing running: the interval clears itself.
+});
+
+test("older script traces require the actual completed report, not just a successful wait call", t => {
+	const { run, done } = fixture("historical");
+	t.after(done);
+	Object.assign(run, { role: "worker", status: "complete", endedAt: 200, acknowledged: false });
+	runs.set(run.id, run);
+	const owner = state.owners.get(run.ownerKey)!;
+	const details = { calls: [{ name: "delegate_ctl", status: "ok", args: JSON.stringify({ action: "wait", runIds: [run.id, "other"] }) }] };
+	const read = (text: string, timestamp = 300) => acknowledgeCodemode(owner, { details, timestamp, content: [{ type: "text", text }] });
+	const report = "complete · historical · role worker · model fixture";
+	read("wait timed out; still running: historical");
+	read(report, 100);
+	assert.equal(run.acknowledged, false);
+	read(report);
+	assert.equal(run.acknowledged, true);
+	run.segment++;
+	run.acknowledged = false;
+	read(report + " · historical reported for segment 1, verbatim");
+	assert.equal(run.acknowledged, false);
+});
+
+test("a recovered timeout counts to the stop, not to process recovery days later", () => {
+	const { run, done } = fixture("unconfirmed");
+	done();
+	run.status = "timeout";
+	run.stopIntent = { cause: "timeout", segment: run.segment, at: run.segmentStartedAt + 1_240_000 };
+	run.endedAt = run.segmentStartedAt + 51 * 3_600_000;
+	assert.equal(segmentDuration(run), 1_240_000);
 });
 
 test("salvage reads last words, changes, last five tools, and how to resume", () => {

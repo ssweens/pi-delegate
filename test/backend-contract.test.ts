@@ -178,6 +178,17 @@ test("mode is Amp's agent mode: created Amp threads only, never with model, neve
 	assert.equal(modeled.ok && modeled.value.backend === "acp" && modeled.value.origin === "created" && modeled.value.model, "high", "model on Amp keeps working as before");
 });
 
+test("agent grants cap at one hour on launch and steer, not on commands", () => {
+	const hour = 3_600_000;
+	for (const start of [{ backend: "pi" as const, role: "worker" }, { backend: "acp" as const, agent: "pi" }]) {
+		assert.equal(validateStartInput({ ...start, task: "work", timeoutMs: hour }).ok, true);
+		assert.equal(validateSteer(start, { message: "continue", timeoutMs: hour }).ok, true);
+		assert.match(errorOf(validateStartInput({ ...start, task: "work", timeoutMs: hour + 1 })).message ?? "", /delegate_ctl renew/);
+		assert.equal(errorOf(validateSteer(start, { message: "continue", timeoutMs: hour + 1 })).field, "timeoutMs");
+	}
+	assert.equal(validateStartInput({ backend: "process", command: "build", timeoutMs: 2 * hour }).ok, true);
+});
+
 // --- capabilities --------------------------------------------------------------------------
 
 test("every capability report covers every lifecycle action for both backends", () => {

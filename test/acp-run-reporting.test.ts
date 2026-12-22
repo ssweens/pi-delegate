@@ -1,7 +1,7 @@
 /**
  * What an ACP run reports, as the live smoke on Codex showed it (todo 058 review): a created
- * session's native ID once the runtime holds it, a report without adapter status lines, a clear
- * failure for a steer on a session a timeout left unusable, and a cancel that does not also wake
+ * session's native ID once the runtime holds it, a report without adapter status lines, same-session
+ * recovery after a timeout, and a cancel that does not also wake
  * the parent. AcpBackend and the Coordinator are real; the runtime is the in-process fake.
  */
 import assert from "node:assert/strict";
@@ -103,16 +103,33 @@ test("adapter status lines stay out of a turn's output and in its event log", as
 	}
 });
 
-test("a steer on a created session a turn timeout left unusable fails RUN_UNUSABLE and says to close it", async (t) => {
-	const s = setup(t);
+test("steer recovers a created session after timeout without resending the original turn", async (t) => {
+	const fake = fakeRuntime();
+	const s = setup(t, fake.factory);
 	const run = await s.start("codex", "WAIT", { timeoutMs: 100 });
 	const [timedOut] = (await s.backend.wait({ runIds: [run.id], mode: "all" })).settled;
 	assert.equal(timedOut!.status, "timeout", acpSummary(timedOut!));
-	const steered = s.backend.steer(run.id, { message: "again" });
-	assert.equal(await codeOf(steered), "RUN_UNUSABLE");
-	await assert.rejects(steered, /close it and start a new run with delegate/);
-	assert.equal((await s.backend.status([run.id]))[0]!.turns.length, 1, "no turn was sent");
+	assert.match(acpSummary(timedOut!), /delegate_ctl steer/);
+	await s.backend.steer(run.id, { message: "again", timeoutMs: 5_000 });
+	const [done] = (await s.backend.wait({ runIds: [run.id], mode: "all" })).settled;
+	assert.equal(done!.session.handle.backendSessionId, timedOut!.session.handle.backendSessionId);
+	assert.deepEqual(done!.turns.map(turn => turn.status), ["timed_out", "completed"]);
+	assert.equal(fake.calls.ensure.length, 1);
+	assert.equal(fake.calls.resume.length, 1);
 	assert.equal((await s.backend.close(run.id, {})).closed, true, "close still releases it");
+});
+
+test("a timed-out agent without resume support stays readable and never starts a replacement", async (t) => {
+	const fake = fakeRuntime();
+	const s = setup(t, (...args) => ({ ...fake.factory(...args), resumeSession: undefined }));
+	const run = await s.start("codex", "WAIT", { timeoutMs: 100 });
+	await s.backend.wait({ runIds: [run.id], mode: "all" });
+	assert.equal(await codeOf(s.backend.steer(run.id, { message: "continue" })), "RUN_NOT_RESUMABLE");
+	const view = await s.backend.result(run.id);
+	assert.equal(view.status, "timeout");
+	assert.equal(view.turns.length, 1);
+	assert.equal(fake.calls.ensure.length, 1);
+	assert.equal((await s.backend.close(run.id, {})).closed, true);
 });
 
 test("a cancel this parent asked for is reported by the cancel, never also as a wake-up", async (t) => {

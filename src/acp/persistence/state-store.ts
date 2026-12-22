@@ -67,6 +67,7 @@ const AcceptanceSchema = z.object({ parsed: z.boolean(), report: z.unknown().opt
 const RequestSchema = z.object({
   id: z.string().min(1), workerName: z.string().min(1), status: z.enum(["running", "completed", "cancelled", "timed_out", "failed"]),
   startedAt: z.iso.datetime(), finishedAt: z.iso.datetime().optional(), output: z.string(), truncated: z.boolean(), eventPath: z.string().optional(),
+  grantMs: z.number().positive().optional(), deadlineAt: z.number().optional(),
   failure: FailureSchema.optional(), stopReason: z.string().optional(), cancellationRequestedAt: z.iso.datetime().optional(), lineageId: z.string().optional(), attempt: z.number().int().positive().optional(), supersededBy: z.string().optional(), predecessorRequestId: z.string().optional(),
   usage: UsageSchema.optional(), acceptance: AcceptanceSchema.optional(), requestedModel: z.string().min(1).optional(), attemptModels: z.array(z.string()).optional(), attempts: z.number().int().positive().optional(),
   delivery: z.enum(["unknown", "accepted"]).optional(), providerOutcome: z.enum(["completed", "cancelled", "failed"]).optional(),

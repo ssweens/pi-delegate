@@ -60,6 +60,8 @@ import {
 	checkCancel,
 	checkClose,
 	DelegateError,
+	MAX_AGENT_TIMEOUT_MS,
+	renewalDue,
 	requireAction,
 	unwrap,
 	turnView,
@@ -272,7 +274,9 @@ function view(run: AcpRunRecord): AcpRunView {
 	const turns = requests.map(turnView);
 	const latest = requests.at(-1);
 	const finishedAt = latest?.finishedAt ? Date.parse(latest.finishedAt) : undefined;
-	const status = run.startError ? "error" : run.starting && turns.length === 0 ? "running" : acpRunStatus(turns);
+	// A fast first turn can finish before send returns its request ID. Don't let wait
+	// claim it before startInBackground has saved the prompt and session to resume.
+	const status = run.startError ? "error" : run.starting ? "running" : acpRunStatus(turns);
 	const handle = worker?.handle;
 	// A created Amp run learns its T-ID after creation; the record keeps it once seen. Any other created
 	// session is named by the session ID its runtime holds from creation (Codex: its rollout's ID). An
@@ -333,6 +337,8 @@ export interface AcpBackendHooks {
 	changed(): void;
 	/** A turn settled while no wait was joined to its run: wake that run's parent. */
 	settled(view: AcpRunView, ownerKey: string): void;
+	/** Advisory only; an unattached parent can receive it on a later watch pass. */
+	expiring?(run: Pick<AcpRunRecord, "id" | "ownerKey">, endsAt: number): boolean;
 	/** Where this parent's ACP run records live. */
 	runDir(ownerKey: string): string;
 	/** A steer is about to start a turn on a run that is not running: throw when the parent's limit on running runs refuses it. */
@@ -498,6 +504,20 @@ export class AcpBackend implements DelegateBackend<"acp"> {
 		return view(run);
 	}
 
+	async renew(runId: string, timeoutMs: number): Promise<number> {
+		const run = this.get(runId);
+		this.writable(run);
+		const turn = view(run).turns.at(-1);
+		const coordinator = existingAcpCoordinator();
+		if (!coordinator || run.parkedAt !== undefined || run.closedAt !== undefined || turn?.status !== "running")
+			throw new DelegateError("RUN_NOT_RUNNING", `${runId} has no active deadline to renew.`);
+		const result = await coordinator.execute({ action: "renew", name: run.worker, requestId: turn.requestId, requestTimeoutMs: timeoutMs });
+		if (!result.ok) throw coordinatorError(result, run);
+		this.saveQuietly(run);
+		this.hooks.changed();
+		return Number(result.details.deadlineAt);
+	}
+
 	async steer(runId: string, input: SteerRequest): Promise<AcpRunView> {
 		const run = this.get(runId);
 		// A turn on a run that is not running makes one more running run.
@@ -508,10 +528,19 @@ export class AcpBackend implements DelegateBackend<"acp"> {
 		if (run.closedAt !== undefined) throw new DelegateError("RUN_CLOSED", `${run.id} is closed; start a new run with delegate`);
 		// On Amp, model selects the same agent mode: a run created with a mode keeps it, as creation refuses both.
 		if (input.model !== undefined && run.mode !== undefined) throw new DelegateError("INPUT_INVALID", `on Amp, mode and model both select the agent mode; ${run.id} runs in mode ${run.mode} for every turn`, "model");
-		const timeoutMs = input.timeoutMs ?? run.timeoutMs;
+		const timeoutMs = input.timeoutMs ?? (run.timeoutMs === undefined ? undefined : Math.min(run.timeoutMs, MAX_AGENT_TIMEOUT_MS));
 		const coordinator = await acpCoordinator();
+		// A created turn's deadline quarantines its worker, not the saved conversation.
+		// Reuse the owned-session recovery path only on an explicit steer. Park first so
+		// a refused reconnect still leaves a readable, closable run with the old identity.
+		if (run.origin === "created" && run.parkedAt === undefined && coordinator.snapshot(run.worker).worker?.status === "failed"
+			&& view(run).turns.at(-1)?.status === "timed_out") {
+			run.parkedAt = Date.now();
+			run.unreleased = true;
+			this.save(run);
+		}
 		if (run.parkedAt !== undefined) await this.revive(run, coordinator);
-		// A session a timeout or a lost transport left failed takes no more turns: say so, not "busy".
+		// A lost transport is not a turn timeout.
 		if (coordinator.snapshot(run.worker).worker?.status === "failed") {
 			const cause = view(run).turns.at(-1)?.failure?.code;
 			const next = run.origin === "opened" ? "close it and open the session again with delegate sessionId" : "close it and start a new run with delegate";
@@ -551,6 +580,7 @@ export class AcpBackend implements DelegateBackend<"acp"> {
 			if (stale && stale.status !== "idle") {
 				const released = await coordinator.execute({ action: "close", name: run.worker, force: true });
 				if (!released.ok) throw coordinatorError(released, run);
+				delete run.unreleased;
 			}
 			if (stale?.status !== "idle") {
 				if (run.origin === "opened") await this.reopen(run, coordinator);
@@ -924,12 +954,17 @@ export class AcpBackend implements DelegateBackend<"acp"> {
 	/** Report a turn's settlement once, to a joined wait or else to the parent. */
 	private watch(run: AcpRunRecord, requestId: string): void {
 		void (async () => {
+			let warnedUntil: number | undefined;
 			for (;;) {
 				const coordinator = existingAcpCoordinator();
 				if (!coordinator) return;
 				const waited = await coordinator.execute({ action: "wait", requestId, waitTimeoutMs: WATCH_SLICE_MS });
 				if (!waited.ok) return;
 				if (!waited.details.timedOut) break;
+				const turn = (waited.details.requests as RequestRecord[])[0];
+				if (turn?.status === "running" && turn.deadlineAt && turn.grantMs && registry().get(run.id) === run
+					&& renewalDue(turn.grantMs, turn.deadlineAt, warnedUntil, Date.now())
+					&& this.hooks.expiring?.(run, turn.deadlineAt)) warnedUntil = turn.deadlineAt;
 			}
 			if (!registry().has(run.id)) return;
 			await Promise.all([this.labelThread(run).catch(() => undefined), this.settledUsage(run)]);
@@ -962,7 +997,8 @@ function turnText(v: AcpRunView): string | undefined {
 	const t = v.turns.at(-1);
 	if (!t) return undefined;
 	const cause = t.failure ? `, cause ${t.failure.code}` : t.stopReason && t.stopReason !== "end_turn" ? `, stop reason ${t.stopReason}` : "";
-	return `turn ${t.requestId}: ${t.status}, delivery ${t.delivery}${t.providerOutcome ? `, provider outcome ${t.providerOutcome}` : ""}${cause}${t.truncated ? ", output truncated" : ""}`;
+	const budget = t.status === "running" && t.deadlineAt ? `, ${Math.max(0, Math.ceil((t.deadlineAt - Date.now()) / 60_000))} min left` : "";
+	return `turn ${t.requestId}: ${t.status}, delivery ${t.delivery}${budget}${t.providerOutcome ? `, provider outcome ${t.providerOutcome}` : ""}${cause}${t.truncated ? ", output truncated" : ""}`;
 }
 
 /** The agent's own model choices, as one status/result read them. */
@@ -1002,7 +1038,9 @@ export function acpSummary(v: AcpRunView): string {
 	if (v.models) lines.push(modelsText(v.models));
 	if (v.status === "idle") lines.push(v.session.origin === "opened" ? "idle: attached without sending a turn" : "idle");
 	if (v.closed) lines.push(v.session.origin === "opened" ? "closed: disconnected; the native session is unchanged" : "closed: session disposed");
-	if (v.parked) {
+	if (!v.closed && v.status === "timeout" && v.session.origin === "created") {
+		lines.push("The timed-out turn will not replay. Use delegate_ctl steer with the next instruction to resume this same session if the agent supports it; check partial work first.");
+	} else if (v.parked) {
 		const released = v.session.origin === "opened" ? "disconnected, the native session unchanged" : "its session closed and kept resumable";
 		const reopen = v.session.origin === "opened" ? "steer reopens the same native session" : "steer resumes it";
 		lines.push(`parked: the parent exited, ${released}; ${reopen}, close ends it${v.parked.interruptedTurn ? `. Turn ${v.parked.interruptedTurn} was still running then` : ""}`);

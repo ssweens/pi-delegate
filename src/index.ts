@@ -28,7 +28,7 @@ import { type ApprovedDefault, readLegacySection, readSettings, writeSettings } 
 import type { LiveSource } from "./inspector.js";
 import { budgetText, clock, firstDeliverableAt, runHealth } from "./health.js";
 import { type AAIndices, acpRowView, asRunView, boardLine, empty, framed, type LiveFacts, type ModelRow, type ModelsDetails, onBoard, resultLines, resultView, type RunView } from "./render.js";
-import { type AcpRunView, firstDeliverableError, type LifecycleAction, type PiStartInput, OVEN_CAPABILITIES, PI_CAPABILITIES, PI_LAUNCH_THINKING_LEVELS, requireAction, validateStartInput, validateSteer } from "./backend.js";
+import { type AcpRunView, firstDeliverableError, type LifecycleAction, MAX_AGENT_TIMEOUT_MS, type PiStartInput, OVEN_CAPABILITIES, PI_CAPABILITIES, PI_LAUNCH_THINKING_LEVELS, requireAction, validateStartInput, validateSteer, validateTimeout } from "./backend.js";
 import { ACP_JOIN_LOST, AcpBackend, acpModelsText, acpResultText, acpStatusText, acpSummary, DelegateError, sessionLabel, unwrap } from "./acp-backend.js";
 import { type Join, type JoinOutcome, joinRuns, waitCancelled } from "./wait.ts";
 import { ProcessBackend, type ProcessRunView } from "./process-backend.js";
@@ -54,7 +54,7 @@ import type { SettingsRow } from "./ui/settings-panel.ts";
 import { FULLSCREEN } from "./ui/overlay.ts";
 import { AGENT_DIR, SETTINGS_PATH } from "./agent-dir.ts";
 import {
-	acknowledge, activeWriter, activityOf, admit, progressAt, allowlist, finishedNotice, PI_BUILTIN_TOOLS, notify, PiBackend, type PiCall, type PiRunSpec, cancelRun, cancelText, capacityError, changed, dismissBlockedWarning, CHILD_SETTLED_PROMPT, childOwner, closeOwner, closingChildren, DEFAULT_TIMEOUT_MS, departed, finalResult, findDeparted, FORK_BRIDGE, harvest, inFlight, listeners, maxDepth, noticeKey, ownedRuns, type Owner, ownerPath, pointerDir, publish, recordedView, redeliver, restoreRun, resultText, type Run, runRecordPaths, runs, saveRun, state, summary, TRUST_UNKNOWN, view, type WaitRow,
+	acknowledge, acknowledgeCodemode, activeWriter, activityOf, admit, budgetAlert, progressAt, segmentDuration, allowlist, finishedNotice, PI_BUILTIN_TOOLS, notify, PiBackend, type PiCall, type PiRunSpec, cancelRun, cancelText, capacityError, changed, dismissBlockedWarning, CHILD_SETTLED_PROMPT, childOwner, closeOwner, closingChildren, DEFAULT_TIMEOUT_MS, departed, finalResult, findDeparted, FORK_BRIDGE, harvest, inFlight, listeners, maxDepth, noticeKey, ownedRuns, type Owner, ownerPath, pointerDir, publish, recordedView, redeliver, restoreRun, resultText, type Run, runRecordPaths, runs, saveRun, state, summary, TRUST_UNKNOWN, view, type WaitRow,
 } from "./pi-backend.ts";
 
 export { AGENT_DIR };
@@ -769,6 +769,7 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 	// The acp backend (acp-backend.ts) over the process's one Coordinator. Its runs belong to a
 	// parent as pi runs do, and a turn that settles with no wait joined wakes that parent the same way.
 	const acp = new AcpBackend({
+		expiring: budgetAlert,
 		ownerKey: () => requireOwner().key,
 		changed,
 		settled: (v, ownerKey) => {
@@ -803,7 +804,7 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 	// The root todo reminder waits while this parent has active children because their completion
 	// re-wakes its loop. SDK children install their own todo tool with reminders disabled.
 	/** A wait returns early while a completion notice is on its way into this turn, so the model reads it. */
-	const noticePending = () => Boolean(owner && inFlight(owner).size);
+	const noticePending = () => Boolean(owner && (owner.budgetPending || inFlight(owner).size));
 	const busy = (target: Owner) => ownedRuns(target).some((run) => !run.completion.settled) || acp.owned(target.key).some((run) => run.status === "running") || processes.owned(target.key).some((run) => run.status === "running");
 	// Only the root owns reminder coordination; each SDK child gets its todo via childTodoExtension.
 	if (!nesting) installTodo(pi, {
@@ -893,7 +894,10 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 		// The parent's persisted receipt is the durable delivery acknowledgement.
 		for (const entry of ctx.sessionManager.getEntries()) {
 			if (entry.type === "custom_message" && entry.customType === "delegate") acknowledge(owner, entry.details);
-			if (entry.type === "message" && entry.message.role === "toolResult") acknowledge(owner, entry.message.details);
+			if (entry.type === "message" && entry.message.role === "toolResult") {
+				if (entry.message.toolName === "codemode") acknowledgeCodemode(owner, entry.message);
+				acknowledge(owner, entry.message.details);
+			}
 		}
 		for (const run of ownedRuns(owner)) if (run.completion.settled) publish(run.completion);
 		for (const notice of owner.pendingNotices?.splice(0) ?? []) notify(bound, notice);
@@ -1022,10 +1026,36 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 			const r = runs.get(id); if (inTree(r)) await cancelRun(r);
 		},
 	};
+	// Nested tool results never enter Pi's transcript. Carry just their settlement
+	// receipts on the enclosing codemode result, alongside the SDK's call trace.
+	// Only message_end / restore acknowledges them, just like a direct wait.
+	const scriptReceipts = new Map<string, { id: string; segment: number; completionReceipt: true }[]>();
+	pi.on("tool_result", event => {
+		if (event.parentToolCallId && event.toolName === "delegate_ctl") {
+			const details = event.details as any;
+			for (const row of details?.kind === "runs" ? details.rows : [details]) {
+				if (!row?.completionReceipt) continue;
+				let receipts = scriptReceipts.get(event.parentToolCallId);
+				if (!receipts) scriptReceipts.set(event.parentToolCallId, receipts = []);
+				receipts.push({ id: row.id, segment: row.segment, completionReceipt: true });
+			}
+		}
+		if (event.toolName !== "codemode") return;
+		const receipts = scriptReceipts.get(event.toolCallId);
+		if (!receipts) return;
+		scriptReceipts.delete(event.toolCallId);
+		if (!event.isError) return { details: { ...(event.details as object), piDelegateReceipts: receipts } };
+	});
 	pi.on("message_end", (event) => {
 		if (!owner?.binding || owner.binding.pi !== pi) return;
 		const message = event.message;
+		if (message.role === "custom" && message.customType === "delegate" && (message.details as any)?.kind === "budget") owner.budgetPending = false;
 		if ((message.role === "custom" && message.customType === "delegate") || message.role === "toolResult") acknowledge(owner, message.details);
+	});
+	// Abort can discard the steer. A stale reminder must not detach later waits.
+	pi.on("agent_settled", () => {
+		scriptReceipts.clear();
+		if (owner?.binding?.pi === pi) owner.budgetPending = false;
 	});
 
 	// What the control call was about, in the header rather than buried in its output.
@@ -1215,7 +1245,7 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 		}
 		const { model, thinking: specThinking, pick: modelPick } = resolved;
 		const thinking = String(p.thinking ?? specThinking ?? role.thinking ?? (tui ? "default" : "medium"));
-		const timeoutMs = p.timeoutMs ?? role.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+		const timeoutMs = p.timeoutMs ?? Math.min(role.timeoutMs ?? DEFAULT_TIMEOUT_MS, MAX_AGENT_TIMEOUT_MS);
 		// Validated against the call's own timeoutMs already; the role's or the default budget is known only here.
 		const late = p.firstDeliverableMin !== undefined ? firstDeliverableError(p.firstDeliverableMin, timeoutMs) : undefined;
 		if (late) throw new DelegateError("INPUT_INVALID", late, "firstDeliverableMin");
@@ -1266,7 +1296,7 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 			"Delegate only for context isolation, parallelism, or a model-tier switch — if the brief would be longer than the expected diff, do the work yourself. " +
 			"Start the brief with a short task title on its own line, then objective, ownership, interfaces/constraints, verification, return shape. " +
 			'Fresh children (default unless the role selects fork) get their own system prompt, applicable instruction files and the brief, not your conversation or appended prompt. Explicit context "fork" inherits your conversation, appended prompt and loaded instructions. omitAgentsMd skips startup instruction files only; launch values override role defaults (scout omits), and later reads still discover nested instructions. This option is in-process Pi only; unsupported runtimes reject it. ' +
-			"Runs in the background by default \u2014 the call returns a run id at once and you are woken once, when the child finishes. There are no progress pings by design; waiting is not your work. Do other work, or use delegate_ctl wait with that runId to block without polling when nothing else can proceed, or delegate_ctl status for a single progress read when someone asks. A launch never joins the child; use delegate_ctl wait only when dependent work needs its result. A child re-binds the extensions your session loaded and calls your session's MCP tools, and gets their tools (built-ins, extension tools, mcp__<server>__<tool>, delegate and delegate_ctl), limited to its role's tools list; at the depth limit (" + MAX_DELEGATION_DEPTH + " unless the user changed it) it gets no delegate or delegate_ctl. Model: automatic use of a role's approved default is checked at launch; MODEL_REVIEW_REQUIRED means inspect delegate_ctl models and ask the user before changing or overriding it. The user's active model set, or the set this call names, replaces the role's base default when it names the role. UI tries its own entry then worker's in the set, then the same order in base defaults, before role model lists and the parent model. For other roles, if no default is approved, the role's model list or the parent model applies. Starts beyond the user's limit on running children fail with CONCURRENCY_LIMIT: wait for one to finish. Proposing a model that is not the approved default is a conversation with the user, not a tool step: state the offering, price, rating and tradeoff, get their answer, then call delegate; if they want it kept, delegate_ctl action=approve. Use delegate_ctl to list roles, wait, check status, steer, or cancel. " +
+			"Runs in the background by default \u2014 the call returns a run id at once. Completion wakes you. Agent grants of 30 min or more also alert you with about 10 min left; use delegate_ctl renew if progress warrants more time. No routine progress pings; waiting is not your work. Do other work, or use delegate_ctl wait with that runId to block without polling when nothing else can proceed, or delegate_ctl status for a single progress read when someone asks. A launch never joins the child; use delegate_ctl wait only when dependent work needs its result. A child re-binds the extensions your session loaded and calls your session's MCP tools, and gets their tools (built-ins, extension tools, mcp__<server>__<tool>, delegate and delegate_ctl), limited to its role's tools list; at the depth limit (" + MAX_DELEGATION_DEPTH + " unless the user changed it) it gets no delegate or delegate_ctl. Model: automatic use of a role's approved default is checked at launch; MODEL_REVIEW_REQUIRED means inspect delegate_ctl models and ask the user before changing or overriding it. The user's active model set, or the set this call names, replaces the role's base default when it names the role. UI tries its own entry then worker's in the set, then the same order in base defaults, before role model lists and the parent model. For other roles, if no default is approved, the role's model list or the parent model applies. Starts beyond the user's limit on running children fail with CONCURRENCY_LIMIT: wait for one to finish. Proposing a model that is not the approved default is a conversation with the user, not a tool step: state the offering, price, rating and tradeoff, get their answer, then call delegate; if they want it kept, delegate_ctl action=approve. Use delegate_ctl to list roles, wait, check status, steer, or cancel. " +
 			'backend "acp" runs an external ACP agent session instead (agent required, e.g. "pi", "amp", "codex", "claude"): it creates a session and sends task as its first turn, or with sessionId opens that exact native session (an Amp T-ID, say) without owning it and sends task only when given. ' +
 			"An ACP child never receives your conversation (no context), and an opened session keeps its native role and model. Its report carries the agent's native session ID and each turn's request ID and delivery. Close an ACP run with delegate_ctl close when done. " +
 			'backend "process" runs a shell command without an agent or model: command is required; task is an optional title. Returns immediately with runId, PID when spawned, outputFile. Agent-only fields fail validation. No execution deadline unless timeoutMs is supplied. Status/result read output and exit facts; wait joins without cancelling on timeout/abort; cancel stops the owned tree. Processes survive turns and reload; quit/session replacement stops them. Reopen reads records without replay or PID adoption.',
@@ -1287,7 +1317,7 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 			tui: Type.Optional(StringEnum(["pi", "claude", "amp"] as const, { description: 'pi only: run the child as that agent\'s own TUI hosted by oven (a tui slice), in a copy of cwd, on the role as an agent template (its claude:/amp: sections for those agents); model is passed to that agent. Default: the role\'s tui line. Implies runtime "oven"; attach with `oven attach <slice>`' })),
 			runtime: Type.Optional(StringEnum(["in-process", "oven"] as const, { description: 'pi only: where the child runs. Default: the role\'s runtime line, else "in-process". "oven" runs it as a bounded oven slice in a copy of cwd; completion releases execution and steer resumes saved history. Parent quit releases it; reload only rebinds. It never receives your conversation' })),
 			cwd: Type.Optional(Type.String()),
-			timeoutMs: Type.Optional(Type.Number({ description: `process: execution deadline in ms, none by default. Agents: abort after this many ms; default ${DEFAULT_TIMEOUT_MS / 60000} min. Size it to the work: a build, suite, or training run that takes hours needs hours here, or it is killed mid-flight` })),
+			timeoutMs: Type.Optional(Type.Number({ description: `Process: execution deadline in ms, none by default. Agents: default ${DEFAULT_TIMEOUT_MS / 60000} min, maximum ${MAX_AGENT_TIMEOUT_MS} ms (1 hour) per grant. For longer work, renew before expiry.` })),
 			firstDeliverableMin: Type.Optional(Type.Number({ description: "pi only: minutes from the start of each segment by which the child should have written its first file; must be under the timeout. Past it with nothing written the run reads no-artifact. Default for a writer: 15 min or 25% of the budget, whichever is sooner; a read-only child has none unless set" })),
 			reason: Type.Optional(Type.String({ description: "one line: why this model for this role; recorded in the run log" })),
 			agent: Type.Optional(Type.String({ description: "acp only: the ACP agent to run, e.g. pi, amp, codex, claude" })),
@@ -1348,15 +1378,16 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 			"Before using this tool, read skills/delegation/SKILL.md if you have not read it in this session. models without runId: every offering across all enabled providers, verbatim from the registry (provider/id, reasoning, context, $/M), plus live OpenRouter pricing, tiered rates, expirations and Artificial Analysis indices, your cached ratings, per-role defaults, blocking drift, and optional upgrades. Use for setup or MODEL_REVIEW_REQUIRED; see skills/delegate-model-setup/SKILL.md. models with an ACP runId list that agent's current model and selectable native/fallback IDs with labels and descriptions. One-run status/result show the same catalog compactly. deals: read-only OpenRouter promotion and price/quality shortlist for frontier and light work; does not choose or approve a model. " +
 			"rate: store quality ratings you researched, per exact offering (provider/id), so choices are grounded; stale after 14 days. approve: record a role's default model after the user agreed in conversation; with set, into that named model set, which the user makes active with /delegate set <name>. " +
 			"roles: list roles. status: one run or all \u2014 a nonblocking progress read: status, current tool, tool calls so far, elapsed, remaining time budget. result: current report without waiting. wait: join an existing runId; returns its final report, immediately if finished. If queued messages arrive while waiting it returns early with the child still running — answer them, then wait again to rejoin. If the child stops without reporting completion it returns an error report instead of blocking until the run budget. Cancelling wait only detaches; the child keeps running. An attached waiter receives completion instead of a separate wake-up. steer: queue a correction or resume a finished child in the background, keeping its context; returns immediately. A running child reads a plain steer only at its next turn boundary (status shows `steer pending` until it does); with interrupt: true abort is requested immediately and the message becomes its next prompt after the current turn settles, same run and budget — use that when a child is silent, looping or in a long think. For a running in-process Pi child, passing model queues the message for the next segment: the current segment stays on its model, then the same run resumes automatically on the requested model after a clean checkpoint. It does not interrupt; interrupt cannot be combined with a queued model switch. Use wait to join the resumed work. Saved children are restored on parent reopen without running; steer revives them with their original configuration unless you pass model:, which moves that child to another offering from the next segment on \u2014 propose it in conversation first, including when the saved offering is exhausted or gone. Explicitly stopped children require restart:true and the user's request. cancel: stop the child and prevent automatic revival. " +
+			"renew: extend a running Pi, Oven or ACP agent's deadline without sending a message or starting a new turn. Check progress first. Never resumes finished work. " +
 			"dismiss: clear the blocked warning in the Agents widget for a Pi or Oven runId without changing its status or checklist. " +
-			"Process runIds support status/result/wait/cancel, with outputFile, bounded output tail, status, exit code and signal. steer/close/models on a process fail ACTION_UNSUPPORTED. No model lookup is needed for commands. " +
+			"Process runIds support status/result/wait/cancel, with outputFile, bounded output tail, status, exit code and signal. steer/renew/close/models on a process fail ACTION_UNSUPPORTED. No model lookup is needed for commands. " +
 			"wait with runIds joins pi, acp and process runs at once and returns when the first settles by default; pass mode=\"all\" when every result is required. timeoutMs only ends that wait, never the runs. " +
-			"Runs started with backend acp take the same runId actions: status and result read the session and its latest turn; wait joins it; steer sends the next turn, queued behind another attachment's active Amp turn when needed; cancel stops only a turn this run started; close releases the session \u2014 a created one is disposed, an opened one only disconnected, never archived or deleted. close is acp only and final. " +
+			"Runs started with backend acp take the same runId actions: status and result read the session and its latest turn; wait joins it; steer sends the next turn, queued behind another attachment's active Amp turn when needed. After a created turn times out, steer tries to resume that exact session and sends only your new message (RUN_NOT_RESUMABLE if unsupported); cancel stops only a turn this run started; close releases the session \u2014 a created one is disposed, an opened one only disconnected, never archived or deleted. close is acp only and final. " +
 			"When the parent exits, its acp runs are parked, not closed: their sessions are released and their records stay readable after a restart; steer reopens one (an opened run by its native ID, a created run by native resume, else RUN_NOT_RESUMABLE). " +
 			"status and result on an open Amp run read the native thread once by default (one amp threads export, never in the background) and return only messages after the last ones this attachment showed, from any participant; a failed read is reported as unknown. Other runs do not observe a native thread. " +
 			"An Amp run's thread cost (amp threads usage) is read once per settled turn, which its wait result or wake-up reports, and by status or result with a runId unless the cached cost is current (a closed run, or a created run with no turn since); unknown when it was never read, and a failed read keeps the last cost with when it was read.",
 		parameters: Type.Object({
-			action: StringEnum(["models", "deals", "rate", "approve", "roles", "status", "result", "wait", "steer", "cancel", "close", "dismiss"] as const),
+			action: StringEnum(["models", "deals", "rate", "approve", "roles", "status", "result", "wait", "steer", "renew", "cancel", "close", "dismiss"] as const),
 			role: Type.Optional(Type.String({ description: "approve: role name" })),
 			set: Type.Optional(Type.String({ description: "approve: save into this named model set (created if new) instead of the role's base default" })),
 			model: Type.Optional(Type.String({ description: "approve: provider/id[:thinking] the user agreed to. steer: run the next segment on this offering instead of the child's saved one; the user chooses it, you never substitute silently" })),
@@ -1367,7 +1398,7 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 			discardPersistentState: Type.Optional(Type.Boolean({ description: "close, created acp sessions only: do not keep the session resumable" })),
 			restart: Type.Optional(Type.Boolean({ description: "steer only: restart an explicitly stopped child, only when the user requested it" })),
 			interrupt: Type.Optional(Type.Boolean({ description: "steer only, a running in-process pi child: request abort now and queue message as its next prompt, in the same run and budget. Returns without waiting for tool cleanup; the next prompt starts only after the current turn settles. Without it a steer waits for the child's next turn boundary, which can be many minutes in a long think. Use it when the child is silent, looping or deep in a long think and that wait is unacceptable. Refused for a settled child (a plain steer resumes it), an oven run, and acp runs" })),
-			timeoutMs: Type.Optional(Type.Number({ description: "steer: adds this much time from now to the child (ms) \u2014 on a running child the clock is re-armed at once and ends this long from now; an inactive child gets it as the budget of its next segment. wait: stop waiting after this many ms; the runs keep going" })),
+			timeoutMs: Type.Optional(Type.Number({ description: "renew: time from now in ms (default and maximum 3600000); must move the deadline later. steer: up to 3600000 ms from now for a running Pi child, or for the next segment or ACP turn. wait: stop waiting after this many ms; the runs keep going" })),
 			message: Type.Optional(Type.String({ description: "steer: the correction. global models/deals: substring filter. approve: one-line reason the user agreed to" })),
 			ratings: Type.Optional(
 				Type.Array(
@@ -1385,7 +1416,7 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 			remember(ctx);
 			// Idle lead sessions may have retired with readable descendants. Reattach their saved
 			// owner chain (without a model turn), as the Agents frame does before steering one.
-			const runAction = ["status", "result", "wait", "steer", "cancel", "close", "models", "dismiss"].includes(p.action);
+			const runAction = ["status", "result", "wait", "steer", "renew", "cancel", "close", "models", "dismiss"].includes(p.action);
 			const requestedIds = p.action === "wait" ? p.runIds ?? (p.runId ? [p.runId] : []) : runAction && p.runId ? [p.runId] : [];
 			try {
 				for (const id of requestedIds) {
@@ -1583,7 +1614,7 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 				const owned = ownedRuns(owner);
 				const external = acp.owned(owner.key);
 				const commands = processes.owned(owner.key);
-				const lines = [...owned.filter((r) => onBoard(r, promptAt)).map((r) => boardLine({ ...r, lastProgressAt: progressAt(r), durationMs: (r.status === "running" ? Date.now() : (r.endedAt ?? Date.now())) - r.segmentStartedAt })), ...external.map((v) => acpSummary(v).split("\n")[0]), ...commands.map((v) => processText(v, false))];
+				const lines = [...owned.filter((r) => onBoard(r, promptAt)).map((r) => boardLine({ ...r, lastProgressAt: progressAt(r), durationMs: segmentDuration(r) })), ...external.map((v) => acpSummary(v).split("\n")[0]), ...commands.map((v) => processText(v, false))];
 				return { content: [{ type: "text", text: lines.join("\n") || "no runs" }], details: { kind: "runs", rows: [...owned.map(recordedView), ...external, ...commands] } };
 			}
 			// One wait for one run or several, of either backend (waitRuns).
@@ -1592,6 +1623,15 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 				try {
 					if (!ids.length) throw new DelegateError("INPUT_INVALID", "wait needs runId or runIds", "runIds");
 					return await waitRuns(owner, ids, p.mode ?? "any", ctx, signal, p.timeoutMs);
+				} catch (error) { return failed(error); }
+			}
+			if (p.action === "renew") {
+				try {
+					if (!p.runId) throw new DelegateError("INPUT_INVALID", "renew needs runId", "runId");
+					const backend = acp.find(p.runId, owner.key) ? acp : piBackend;
+					const grant = unwrap(validateTimeout(p.timeoutMs ?? MAX_AGENT_TIMEOUT_MS, backend.name));
+					const endsAt = await backend.renew(p.runId, grant);
+					return { content: [{ type: "text", text: `${p.runId}: renewed until ${clock(endsAt)} (${grant} ms from now). No new turn started.` }], details: { runId: p.runId, endsAt } };
 				} catch (error) { return failed(error); }
 			}
 			if (acp.find(p.runId, owner.key)) {

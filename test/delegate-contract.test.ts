@@ -72,7 +72,7 @@ function nativeRuntime(natives: Map<string, NativeSessionDescription>) {
 
 /** The run-level actions, each as the one tool call that performs it, in the order the table runs them. */
 type RunAction = Exclude<LifecycleAction, "create" | "open">;
-const RUN_ACTIONS = ["status", "result", "wait", "steer", "cancel", "close"] as const satisfies readonly RunAction[];
+const RUN_ACTIONS = ["status", "result", "wait", "steer", "renew", "cancel", "close"] as const satisfies readonly RunAction[];
 type Missing = Exclude<RunAction, (typeof RUN_ACTIONS)[number]>;
 // A lifecycle action added to the contract without a row here fails the typecheck.
 const everyRunAction: [Missing] extends [never] ? true : Missing = true;
@@ -100,6 +100,7 @@ test("the delegate contract, by backend, origin and agent, through delegate and 
 		result: (id) => h.ctl("result", id),
 		wait: (id) => h.ctl("wait", id),
 		steer: (id) => h.ctl("steer", id, { message: "WAIT hold" }),
+		renew: (id) => h.ctl("renew", id),
 		cancel: (id) => h.ctl("cancel", id),
 		close: (id) => h.ctl("close", id, { force: true }),
 	};
@@ -161,6 +162,19 @@ test("the delegate contract, by backend, origin and agent, through delegate and 
 			assert.equal(codeOf(missing), "RUN_NOT_FOUND", missing.content[0].text);
 			assert.equal(JSON.stringify(fake.calls), before, "a rejected call creates, opens, cancels and closes nothing");
 			await h.runtime.session.agent.waitForIdle();
+		});
+
+		await t.test("renew keeps the same ACP request alive past the old deadline without another send", async () => {
+			const started = await delegate({ backend: "acp", agent: "pi", task: "WAIT renew", timeoutMs: 500 });
+			const { id, turns } = started.details;
+			const renewed = await h.ctl("renew", id, { timeoutMs: 10_000 });
+			assert.ok(renewed.details.endsAt > turns[0].deadlineAt, renewed.content[0].text);
+			const waiting = await h.ctl("wait", id, { timeoutMs: 600 });
+			assert.equal(waiting.details.status, "running", waiting.content[0].text);
+			assert.deepEqual(waiting.details.turns.map((turn: any) => [turn.requestId, turn.deadlineAt]), [[turns[0].requestId, renewed.details.endsAt]]);
+			await h.ctl("cancel", id);
+			assert.equal(codeOf(await h.ctl("renew", id)), "RUN_NOT_RUNNING");
+			await h.ctl("close", id);
 		});
 
 		await t.test("cancel never reaches a turn this run did not start", async () => {

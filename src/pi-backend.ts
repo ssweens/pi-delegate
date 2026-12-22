@@ -13,7 +13,7 @@ import { basename, dirname, extname, join } from "node:path";
 import { createAgentSession, type DefaultResourceLoader, type ExtensionAPI, type ExtensionContext, ModelRuntime, SessionManager, SettingsManager } from "@earendil-works/pi-coding-agent";
 import { AGENT_DIR, SETTINGS_PATH } from "./agent-dir.ts";
 import { type AcpBackend, runningAcpRuns } from "./acp-backend.js";
-import { type AcpRunView, type BackendCapabilities, type CancelRequest, type CloseRequest, DelegateError, type DelegateBackend, OVEN_CAPABILITIES, PI_CAPABILITIES, type PiRunView, type PiStartInput, requireAction, type SteerRequest, unwrap, type WaitOutcome, type WaitRequest } from "./backend.js";
+import { type AcpRunView, type BackendCapabilities, type CancelRequest, type CloseRequest, DelegateError, type DelegateBackend, MAX_AGENT_TIMEOUT_MS, OVEN_CAPABILITIES, PI_CAPABILITIES, type PiRunView, type PiStartInput, renewalDue, requireAction, type SteerRequest, unwrap, type WaitOutcome, type WaitRequest } from "./backend.js";
 import { RunCompletion } from "./completion.js";
 import { readDelegateSettings } from "./delegate-settings.ts";
 import type { LiveSource } from "./inspector.js";
@@ -77,7 +77,11 @@ export interface Run {
 	tools: string[];
 	/** Names it may not have whatever its list says: the delegation pair at the depth cap. */
 	withheld?: string[];
+	/** Total segment budget, including time already spent before a renewal. */
 	timeoutMs: number;
+	/** Last grant from now, not cumulative elapsed time. */
+	grantMs?: number;
+	warnedUntil?: number;
 	sessionId: string;
 	completion: RunCompletion<RunResult>;
 	role: string;
@@ -256,6 +260,8 @@ export interface Owner {
 	detach?: () => Promise<void>;
 	/** Late-report notices that arrived while this owner had no binding (a reload); attach delivers them. */
 	pendingNotices?: Notice[];
+	/** Pi's hasPendingMessages does not include our custom steer during a blocking wait. */
+	budgetPending?: boolean;
 }
 export interface RuntimeState {
 	runs: Map<string, Run>;
@@ -422,7 +428,7 @@ function deliver(owner: Owner, message: Notice, retry: () => void) {
 	// Ordinary model-created children retain their existing next-request steer delivery.
 	// Health and extension-budget alerts are advisory, not durable reports: replay can make them stale.
 	const kind = (message.details as any)?.kind;
-	if (kind !== "watchdog" && kind !== "extend-request") inFlight(owner).set(noticeKey(message), message);
+	if (kind !== "watchdog" && kind !== "extend-request" && kind !== "budget") inFlight(owner).set(noticeKey(message), message);
 	owner.binding.pi.sendMessage(message, { deliverAs: (message.details as any)?.userStarted ? "followUp" : "steer", triggerTurn: true });
 }
 
@@ -526,17 +532,25 @@ export const finishedNotice = (report: string, details: unknown): Notice => ({ c
  * An exception about a running run, told to its owner as one short notice by the completion path (notify). Advisory:
  * an owner between bindings, or a delegating child that is not mid-turn, goes without it, so an alert never revives one.
  */
-function alert(run: Run, kind: "extend-request" | "watchdog", content: string) {
+type AlertRun = Pick<Run, "id" | "ownerKey" | "foreign" | "userStarted">;
+
+function alert(run: AlertRun, kind: "extend-request" | "watchdog" | "budget", content: string) {
 	const owner = state.owners.get(run.ownerKey);
-	if (!owner?.binding || owner.closed || run.foreign) return;
-	if (owner.parentRun && !takesFollowUp(owner.parentRun)) return;
+	if (!owner?.binding || owner.closed || run.foreign) return false;
+	if (owner.parentRun && !takesFollowUp(owner.parentRun)) return false;
+	if (kind === "budget") owner.budgetPending = true;
 	notify(owner, { customType: "delegate", display: true, content: `delegate alert: ${content}`,
 		details: { kind, runId: run.id, ...(run.userStarted ? { userStarted: true } : {}) } });
+	return true;
+}
+
+export function budgetAlert(run: AlertRun, endsAt: number, now = Date.now()) {
+	return alert(run, "budget", `${run.id} ends ${clock(endsAt)} (${Math.ceil((endsAt - now) / 60_000)} min left). Check status. If it is making progress and needs longer, use delegate_ctl {"action":"renew","runId":"${run.id}"} for an hour from now. Otherwise let it finish.`);
 }
 
 /** The line a child ends its message with to ask for more time (the wrap-up steer tells it how). */
 const EXTEND_LINE = /^EXTEND:\s*(\d+)\s*[-—:]?\s*(.*)$/m;
-const MAX_EXTEND_MIN = 60;
+const MAX_EXTEND_MIN = MAX_AGENT_TIMEOUT_MS / 60_000;
 
 /** Progress for health.ts from a child's session events, and an `EXTEND:` request in an assistant message, told to its owner. */
 export function trackProgress(run: Run, ev: any, now = Date.now()) {
@@ -568,10 +582,12 @@ export function progressAt(run: Pick<Run, "lastProgressAt" | "sessionFile">): nu
 
 /**
  * The watchdog's look at one run: a notice when it stops moving (retrying, looping, silent, no-artifact, browsing or
- * slow), once per verdict until it moves again. Exception-only: a moving run is never reported.
+ * slow), once per verdict until it moves again. The renewal reminder is independent of progress.
  */
 export function healthAlert(run: Run, now = Date.now()) {
 	const health = runHealth({ ...run, lastProgressAt: progressAt(run) }, now);
+	if (health.endsAt !== undefined && renewalDue(run.grantMs ?? run.timeoutMs, health.endsAt, run.warnedUntil, now)
+		&& budgetAlert(run, health.endsAt, now)) run.warnedUntil = health.endsAt;
 	if (health.verdict === "moving" || health.verdict === "settled") { run.alerted = undefined; return; }
 	// One provider retry is routine backoff; the parent hears about it only from the second attempt.
 	if (health.verdict === "retrying" && (run.providerRetry?.attempt ?? 0) < 2) return;
@@ -648,7 +664,7 @@ const piStore = new RunStore<Run, RunRecord>({
 			run.status = run.stopIntent?.cause ?? run.status;
 			if (run.haltNote || !run.endedAt) {
 				run.haltNote = undefined;
-				run.endedAt ??= savedAt;
+				run.endedAt ??= run.stopIntent?.at ?? savedAt;
 				const diagnostic = run.stopIntent
 					? "The previous owning process ended before execution settlement was observed. Its in-process execution is gone; the saved stop cause is retained, not proof of a cooperative tool outcome. Inspect the saved work before continuing."
 					: "The previous owning process's in-process subtree is no longer live here. The completed segment and explicit stop are retained; recovery is not proof that every tool stopped cooperatively. Inspect the saved work before an explicit restart.";
@@ -831,8 +847,14 @@ export function harvest(run: Run) {
 
 const MAX_TOOL_CALLS = 200;
 
+/** Waiting for tool release or a later owner to confirm it is not agent execution time. */
+export function segmentDuration(run: Run): number {
+	const stop = run.stopIntent?.segment === run.segment ? run.stopIntent.at : undefined;
+	return (stop ?? run.endedAt ?? Date.now()) - run.segmentStartedAt;
+}
+
 export function view(run: Run): RunView {
-	const taskDurationMs = (run.status === "running" ? Date.now() : (run.endedAt ?? Date.now())) - run.segmentStartedAt;
+	const taskDurationMs = segmentDuration(run);
 	return {
 		id: run.id,
 		segment: run.segment,
@@ -889,7 +911,7 @@ export function recordedView(run: Run): RunView {
 }
 
 export function summary(run: Run): string {
-	const dur = (run.status === "running" ? Date.now() : (run.endedAt ?? Date.now())) - run.segmentStartedAt;
+	const dur = segmentDuration(run);
 	const parts = [
 		`${run.status} · ${run.id}`,
 		`role ${run.role}`,
@@ -1379,7 +1401,32 @@ export function publish(completion: RunCompletion<RunResult>) {
 	} catch (error) { owner.queued.delete(key); throw error; }
 }
 
+/** Older codemode results kept the nested call trace, but not its receipt. Only
+ * accept a successful read that actually printed this run's completed report.
+ * A wait call by itself proves nothing: it may have timed out or returned a sibling. */
+export function acknowledgeCodemode(owner: Owner, message: any) {
+	if (message.isError || message.details?.piDelegateReceipts || !Array.isArray(message.details?.calls)) return;
+	for (const call of message.details.calls) {
+		if (call.name !== "delegate_ctl" || call.status !== "ok" || typeof call.args !== "string") continue;
+		let args;
+		try { args = JSON.parse(call.args); } catch { continue; }
+		if (args?.action !== "wait" && args?.action !== "result") continue;
+		for (const id of Array.isArray(args.runIds) ? args.runIds : [args.runId]) {
+			const run = runs.get(id);
+			if (!run || run.ownerKey !== owner.key || run.acknowledged || run.status !== "complete" || !run.endedAt || !(message.timestamp >= run.endedAt)) continue;
+			const header = `complete · ${run.id} · role ${run.role} · model `;
+			const segment = `${run.id} reported for segment ${run.segment}, verbatim`;
+			if (message.content.some((part: any) => part.type === "text" && part.text.includes(header) && (run.segment === 1 || part.text.includes(segment))))
+				acknowledge(owner, { id, segment: run.segment, completionReceipt: true });
+		}
+	}
+}
+
 export function acknowledge(owner: Owner, details: any) {
+	if (Array.isArray(details?.piDelegateReceipts)) {
+		for (const receipt of details.piDelegateReceipts) acknowledge(owner, receipt);
+		return;
+	}
 	// A several-run wait delivers each settled pi run it reports, with that run's own receipt.
 	if (details?.kind === "runs" && Array.isArray(details.rows)) { for (const row of details.rows) acknowledge(owner, row); return; }
 	const run = details?.id ? runs.get(details.id) : undefined;
@@ -1532,7 +1579,7 @@ async function steerLive(run: Run, message: string) {
 /** A segment's clock starts: its budget, and its progress for the watchdog, count from now. */
 function beginSegment(run: Run) {
 	run.segmentStartedAt = run.lastProgressAt = Date.now();
-	run.turnStartedAt = run.alerted = run.extendRequest = undefined;
+	run.turnStartedAt = run.alerted = run.extendRequest = run.warnedUntil = undefined;
 	armTimeout(run);
 }
 
@@ -1540,9 +1587,9 @@ function beginSegment(run: Run) {
  * Arm the current segment's hard timeout, and ahead of it the wrap-up steer: WRAP_UP_MIN_MS or 15% of the budget
  * before the end, whichever is larger, unless the budget is shorter than that lead or the run is past it.
  */
-export function armTimeout(run: Run) {
+export function armTimeout(run: Run, now = Date.now()) {
 	disarm(run);
-	const spent = Date.now() - run.segmentStartedAt;
+	const spent = now - run.segmentStartedAt;
 	if (spent >= run.timeoutMs) throw new Error(`${run.id} has already run ${Math.round(spent / 60000)} min of this segment; a ${Math.round(run.timeoutMs / 60000)} min budget is already spent. Pass a larger timeoutMs.`);
 	const completion = run.completion, segment = run.segment;
 	run.timer = setTimeout(() => {
@@ -1558,13 +1605,23 @@ export function armTimeout(run: Run) {
 		if (run.runtime === "oven") void haltSlice(run);
 		else void Promise.resolve(run.session?.abort()).catch(() => {});
 	}, run.timeoutMs - spent);
-	const lead = Math.max(WRAP_UP_MIN_MS, run.timeoutMs * 0.15);
+	const lead = Math.max(WRAP_UP_MIN_MS, (run.grantMs ?? run.timeoutMs) * 0.15);
 	const wrapIn = run.timeoutMs - spent - lead;
-	if (lead < run.timeoutMs && wrapIn > 0) run.wrapTimer = setTimeout(() => {
+	if (wrapIn > 0) run.wrapTimer = setTimeout(() => {
 		run.wrapTimer = undefined;
 		if (run.status === "running" && !run.completion.settled) steerLive(run, wrapUpMessage(lead)).catch(() => {});
 	}, wrapIn);
 	watch();
+}
+
+/** Keep the segment's progress clock intact. Only the hard stop and wrap-up move. */
+function retime(run: Run, grantMs: number, now = Date.now()) {
+	run.grantMs = grantMs;
+	run.timeoutMs = now - run.segmentStartedAt + grantMs;
+	run.extendRequest = undefined;
+	armTimeout(run, now);
+	saveRun(run);
+	changed();
 }
 
 export type Replacement = { model?: string; thinking?: string; contextWindow?: number; timeoutMs?: number };
@@ -1586,6 +1643,8 @@ function beginResume(run: Run, restart: boolean, replacement?: Replacement) {
 	// sends the next segment to the old provider, so a new offering reopens from the transcript.
 	const rebind = rebinds(run, replacement);
 	const next: Run = { ...run, ...replacement, segment: run.segment + 1, stopped: false, acknowledged: false,
+		// A saved pre-cap run or a renewed segment may have a multi-hour total. Never inherit that total.
+		timeoutMs: Math.min(replacement?.timeoutMs ?? run.grantMs ?? run.timeoutMs, MAX_AGENT_TIMEOUT_MS), grantMs: undefined,
 		// A new segment must not publish the prior segment's report while it is still running.
 		output: "", outputAt: undefined,
 		status: "running", endedAt: undefined, error: undefined, stopIntent: undefined, haltNote: undefined, revision: run.revision + 1,
@@ -2002,6 +2061,7 @@ export class PiBackend implements DelegateBackend<"pi"> {
 		// A running oven slice takes the message into its running work, as a live session's steer does.
 		if (run.runtime === "oven" && run.status === "running" && run.sliceId) {
 			if (replacement?.model) throw new Error(`${run.id} is running as an oven slice; its model cannot be changed in flight.`);
+			if (replacement?.timeoutMs !== undefined) retime(run, replacement.timeoutMs);
 			try { await steerLive(run, message); }
 			catch (error) { if (error instanceof SliceExpired) throw new DelegateError("RUN_EXPIRED", expiredText(run, error)); throw error; }
 			return;
@@ -2016,23 +2076,11 @@ export class PiBackend implements DelegateBackend<"pi"> {
 					if (interrupt) throw new DelegateError("INPUT_INVALID", "A queued model switch cannot also interrupt the current segment.", "interrupt");
 					if (childOwner(run)?.busy?.()) throw new Error(`${run.id} has children of its own that have not settled; wait for them before switching its model.`);
 					run.pendingModelSwitch = { message, replacement };
-					if (replacement.timeoutMs !== undefined) {
-						run.timeoutMs = Date.now() - run.segmentStartedAt + replacement.timeoutMs;
-						run.extendRequest = undefined;
-						armTimeout(run);
-					}
-					saveRun(run);
-					changed();
+					if (replacement.timeoutMs !== undefined) retime(run, replacement.timeoutMs);
+					else { saveRun(run); changed(); }
 					return;
 				}
-				if (replacement?.timeoutMs !== undefined) {
-					// More time is the one change a live segment can take: it ends `timeoutMs` from now, re-armed at once.
-					run.timeoutMs = Date.now() - run.segmentStartedAt + replacement.timeoutMs;
-					run.extendRequest = undefined;
-					armTimeout(run);
-					saveRun(run);
-					changed();
-				}
+				if (replacement?.timeoutMs !== undefined) retime(run, replacement.timeoutMs);
 				if (interrupt) {
 					// launch() sees the message once the aborted prompt returns and sends it as the next prompt; the
 					// run never settles in between. A second interrupt before then joins the first.
@@ -2169,6 +2217,18 @@ export class PiBackend implements DelegateBackend<"pi"> {
 		})();
 		void this.launch(run, spec.task, onUpdate, loader).then(() => publish(completion));
 		return run;
+	}
+
+	async renew(runId: string, timeoutMs: number): Promise<number> {
+		const run = this.get(runId);
+		if (run.foreign) throw ownedElsewhereError(run);
+		const now = Date.now(), endsAt = run.segmentStartedAt + run.timeoutMs;
+		if (run.status !== "running" || !run.timer || run.completion.settled || now >= endsAt)
+			throw new DelegateError("RUN_NOT_RUNNING", `${runId} has no active deadline to renew.`);
+		if (now + timeoutMs <= endsAt)
+			throw new DelegateError("INPUT_INVALID", "renew must move the deadline later. timeoutMs counts from now.", "timeoutMs");
+		retime(run, timeoutMs, now);
+		return now + timeoutMs;
 	}
 
 	/** delegate_ctl steer: `model` and `timeoutMs` apply to this and later segments; a running run can take only more time. */

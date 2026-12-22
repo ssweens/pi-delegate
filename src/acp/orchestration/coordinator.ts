@@ -26,9 +26,10 @@ interface CoordinatorTerminal {
 }
 
 type Action = Record<string, unknown> & { action: string };
+type TimedRequest = RequestRecord & { grantMs: number; deadlineAt: number };
 
 /** claims: the machine-wide claims this worker holds (its writer cwd, its native session), released when it closes. */
-interface LiveWorker { record: WorkerRecord; runtime: RuntimePort; claims?: string[]; turn?: RuntimeTurn; pending?: { requestId: string }; deadline?: NodeJS.Timeout; stopObservation?: () => void }
+interface LiveWorker { record: WorkerRecord; runtime: RuntimePort; claims?: string[]; turn?: RuntimeTurn; pending?: { requestId: string }; deadline?: NodeJS.Timeout; timeoutCleanup?: Promise<boolean>; stopObservation?: () => void }
 type RuntimeFactory = (cwd: string, stateDir: string, profile: Profile, origin?: SessionOrigin) => RuntimePort;
 const ownedSessionKey = (session: SessionProvenance) => JSON.stringify([session.agent, session.profileName, session.role, session.cwd, session.sessionId]);
 const nativeSessionKey = (agent: string, native: NativeSessionDescription) => JSON.stringify([agent.toLowerCase(), native.scope, native.id]);
@@ -116,6 +117,7 @@ export class Coordinator {
         case "status": return await this.status(input);
         case "spawn": return await this.spawn(input);
         case "send": return await this.send(input);
+        case "renew": return await this.renew(input);
         case "wait": return await this.wait(input);
         case "result": return this.result(input);
         case "cancel": return await this.cancel(input);
@@ -510,6 +512,24 @@ export class Coordinator {
     return { ok: true, action: "adopt", details: { adopted: true, from, sessions: imported.length } };
   }
 
+  /** Move only this request's deadline, never send another prompt or take over a later turn. */
+  private async renew(input: Action): Promise<StringsResponse> {
+    const worker = this.getWorker(requiredString(input.name, "name"));
+    const requestId = requiredString(input.requestId, "requestId");
+    const request = this.requests.get(requestId);
+    const now = Date.now();
+    if (worker.record.activeRequestId !== requestId || request?.status !== "running" || this.terminalSignals.has(requestId)
+        || request.cancellationRequestedAt || !request.deadlineAt || now >= request.deadlineAt)
+      throw new StringsError("WORKER_NOT_RUNNING", "This turn has no active deadline to renew.");
+    const grantMs = optionalPositive(input.requestTimeoutMs, worker.record.profile.timeoutMs);
+    if (now + grantMs <= request.deadlineAt)
+      throw new StringsError("INPUT_INVALID", "renew must move the deadline later. timeoutMs counts from now.");
+    request.grantMs = grantMs;
+    request.deadlineAt = now + grantMs;
+    await this.persist();
+    return { ok: true, action: "renew", details: { requestId, deadlineAt: request.deadlineAt } };
+  }
+
   private async send(input: Action): Promise<StringsResponse> {
     const worker = this.getWorker(requiredString(input.name, "name"));
     if (worker.record.status !== "idle") throw new StringsError("WORKER_BUSY", `Worker ${worker.record.name} is ${worker.record.status}.`);
@@ -541,7 +561,7 @@ export class Coordinator {
     if (predecessor && this.workers.has(predecessor.workerName)) throw new StringsError("REASSIGNMENT_INVALID", "Close the predecessor worker before reassigning its work.");
     const lineageId = predecessor?.lineageId ?? `lineage_${randomUUID()}`;
     const attempt = [...this.requests.values()].filter(candidate => candidate.lineageId === lineageId).reduce((highest, candidate) => Math.max(highest, candidate.attempt ?? 0), 0) + 1;
-    const record: RequestRecord = { id: requestId, workerName: worker.record.name, status: "running", startedAt: new Date().toISOString(), output: "", truncated: false, eventPath, lineageId, attempt, ...(requestedModel ? { requestedModel } : {}), ...(predecessorRequestId ? { predecessorRequestId } : {}) };
+    const record: TimedRequest = { id: requestId, workerName: worker.record.name, status: "running", grantMs: timeoutMs, deadlineAt: Date.now() + timeoutMs, startedAt: new Date().toISOString(), output: "", truncated: false, eventPath, lineageId, attempt, ...(requestedModel ? { requestedModel } : {}), ...(predecessorRequestId ? { predecessorRequestId } : {}) };
     if (predecessor) predecessor.supersededBy = requestId;
     if (opened) record.delivery = "unknown";
     this.addRequest(record);
@@ -554,7 +574,7 @@ export class Coordinator {
       // the per-TID gate acquire Amp's short-lived execution lease before starting the ACP turn.
       worker.pending = { requestId };
       const observationEnd = new Promise<void>(resolve => { worker.stopObservation = resolve; });
-      const completion = this.runQueuedOpenedRequest(worker, record, prompt, timeoutMs);
+      const completion = this.runQueuedOpenedRequest(worker, record, prompt);
       this.completions.set(requestId, Promise.race([completion, observationEnd]));
       await this.persist();
       return { ok: true, action: "send", details: { requestId, worker: worker.record.name, status: "queued", lineageId, attempt, session: worker.record.handle.backendSessionId ?? worker.record.handle.agentSessionId, decoratedPromptSuffix: "" } };
@@ -574,7 +594,7 @@ export class Coordinator {
     worker.turn = turn;
     void turn.result.then(() => this.terminalSignals.add(requestId), () => this.terminalSignals.add(requestId));
     const observationEnd = new Promise<void>(resolve => { worker.stopObservation = resolve; });
-    const completion = this.runRequest(worker, record, turn, prompt, timeoutMs, requestedModel);
+    const completion = this.runRequest(worker, record, turn, prompt, requestedModel);
     this.completions.set(requestId, opened ? Promise.race([completion, observationEnd]) : completion);
     await this.persist();
     return { ok: true, action: "send", details: { requestId, worker: worker.record.name, status: "running", lineageId, attempt, ...(requestedModel ? { requestedModel } : {}), session: worker.record.handle.backendSessionId ?? worker.record.handle.agentSessionId, decoratedPromptSuffix: decorated.slice(prompt.length) } };
@@ -599,7 +619,7 @@ export class Coordinator {
   }
 
   /** Run one opened Amp request after every earlier request for the same T-ID has settled. */
-  private async withNativeTurn(worker: LiveWorker, request: RequestRecord, deadline: number, task: (remainingMs: number) => Promise<void>): Promise<void> {
+  private async withNativeTurn(worker: LiveWorker, request: TimedRequest, task: (remainingMs: number) => Promise<void>): Promise<void> {
     const key = this.nativeTurnKey(worker);
     const previous = nativeTurnQueues.get(key) ?? Promise.resolve();
     let releaseLocal!: () => void;
@@ -607,21 +627,22 @@ export class Coordinator {
     const tail = previous.then(() => gate);
     nativeTurnQueues.set(key, tail);
     try {
-      const previousRemaining = deadline - Date.now();
-      if (previousRemaining <= 0 || !(await settlesWithin(previous, previousRemaining))) {
-        this.settleQueuedTimeout(worker, request);
-        return;
+      while (request.status === "running") {
+        const left = request.deadlineAt - Date.now();
+        if (left <= 0) { this.settleQueuedTimeout(worker, request); return; }
+        if (await settlesWithin(previous, left)) break;
+        // The owner may have renewed the queued request during this wait.
       }
       let claims: string[] | undefined;
       while (request.status === "running") {
-        const remaining = deadline - Date.now();
+        const remaining = request.deadlineAt - Date.now();
         if (remaining <= 0) {
           this.settleQueuedTimeout(worker, request);
           return;
         }
         try {
           claims = await this.claims.acquireAll([nativeTurnClaim(worker.record.profile.agent, worker.record.native!.id)]);
-          if (Date.now() >= deadline || request.status !== "running") {
+          if (Date.now() >= request.deadlineAt || request.status !== "running") {
             await this.claims.release(claims);
             claims = undefined;
             if (request.status === "running") this.settleQueuedTimeout(worker, request);
@@ -634,7 +655,7 @@ export class Coordinator {
         }
       }
       if (request.status !== "running") return;
-      try { await task(Math.max(1, deadline - Date.now())); }
+      try { await task(Math.max(1, request.deadlineAt - Date.now())); }
       finally { if (claims) await this.claims.release(claims); }
     } finally {
       releaseLocal();
@@ -665,10 +686,9 @@ export class Coordinator {
     worker.record.updatedAt = new Date().toISOString();
   }
 
-  private async runQueuedOpenedRequest(worker: LiveWorker, request: RequestRecord, prompt: string, timeoutMs: number): Promise<void> {
-    const deadline = Date.now() + timeoutMs;
+  private async runQueuedOpenedRequest(worker: LiveWorker, request: TimedRequest, prompt: string): Promise<void> {
     try {
-      await this.withNativeTurn(worker, request, deadline, async remainingMs => {
+      await this.withNativeTurn(worker, request, async remainingMs => {
         if (request.status !== "running") return;
         let turn: RuntimeTurn;
         try {
@@ -679,7 +699,7 @@ export class Coordinator {
         }
         worker.turn = turn;
         void turn.result.then(() => this.terminalSignals.add(request.id), () => this.terminalSignals.add(request.id));
-        await this.runRequest(worker, request, turn, prompt, remainingMs);
+        await this.runRequest(worker, request, turn, prompt);
       });
     } catch (error) {
       this.settleQueuedFailure(worker, request, error);
@@ -690,52 +710,60 @@ export class Coordinator {
     }
   }
 
-  private async runRequest(worker: LiveWorker, request: RequestRecord, firstTurn: RuntimeTurn, prompt: string, timeoutMs: number, requestedModel?: string): Promise<void> {
+  private async runRequest(worker: LiveWorker, request: TimedRequest, firstTurn: RuntimeTurn, prompt: string, requestedModel?: string): Promise<void> {
     const profile = worker.record.profile;
     const opened = worker.record.origin === "opened";
     const maxAttempts = opened ? 1 : profile.maxAttempts ?? 1;
     const fallback = opened ? [] : profile.fallbackModels ?? [];
     const retryEnabled = maxAttempts > 1 || fallback.length > 0;
-    const deadline = Date.now() + timeoutMs;
+    const timeoutFailure = () => ({ code: "TURN_TIMEOUT", message: `Coordinator deadline exceeded after ${request.grantMs}ms.`, retryable: !opened });
     const onDeadline = async (): Promise<void> => {
       if (this.terminalSignals.has(request.id) || request.status !== "running") return;
+      // Renew only moves the deadline later. Recheck it before stopping work.
+      const left = request.deadlineAt - Date.now();
+      if (left > 0) {
+        worker.deadline = setTimeout(() => { void onDeadline(); }, left).unref();
+        return;
+      }
       const turn = worker.turn;
       request.status = "timed_out";
       request.finishedAt = new Date().toISOString();
       request.stopReason = "timed_out";
-      request.failure = { code: "TURN_TIMEOUT", message: `Coordinator deadline exceeded after ${timeoutMs}ms.`, retryable: !opened };
+      request.failure = timeoutFailure();
       if (opened) {
         worker.stopObservation?.();
         await this.persist();
         return; // Stop waiting; the native turn still owns its execution lifetime.
       }
       worker.record.status = "failed";
-      await this.persist();
-      if (turn) {
+      // The report can reach the parent before cancellation finishes. A same-session resume
+      // must never race a late runtime.close on the old handle.
+      worker.timeoutCleanup = (async () => {
+        await this.persist();
+        if (!turn) return false;
         const grace = worker.record.profile.cancellationGraceMs;
         await settlesWithin(turn.cancel("coordinator deadline"), grace).catch(() => false);
-        await withTimeout(Promise.allSettled([
+        const cleanup = await Promise.allSettled([
           turn.closeStream("coordinator deadline exceeded"),
           worker.runtime.close(worker.record.handle, "coordinator deadline exceeded", false),
-        ]), grace);
-      }
-      worker.record.status = "failed";
-      worker.record.updatedAt = new Date().toISOString();
-      await this.persist();
+        ]);
+        worker.record.updatedAt = new Date().toISOString();
+        await this.persist();
+        return cleanup.every(result => result.status === "fulfilled");
+      })().catch(() => false);
     };
-    worker.deadline = setTimeout(() => { void onDeadline(); }, timeoutMs);
-    worker.deadline.unref?.();
+    worker.deadline = setTimeout(() => { void onDeadline(); }, request.deadlineAt - Date.now()).unref();
     request.attemptModels = [];
     let attempts = 0;
     try {
       let turn = firstTurn;
       for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-        if (Date.now() >= deadline) {
+        if (Date.now() >= request.deadlineAt) {
           if (request.status === "running") {
             request.status = "timed_out";
             request.finishedAt = new Date().toISOString();
             request.stopReason = "timed_out";
-            request.failure = { code: "TURN_TIMEOUT", message: `Coordinator deadline exceeded after ${timeoutMs}ms.`, retryable: !opened };
+            request.failure = timeoutFailure();
             worker.record.status = "failed";
           }
           break;
@@ -776,7 +804,7 @@ export class Coordinator {
         // The prior attempt's terminal signal is stale for the new turn; clear it
         // so the deadline handler can still fire if the new turn gets stuck.
         this.terminalSignals.delete(request.id);
-        const remaining = deadline - Date.now();
+        const remaining = request.deadlineAt - Date.now();
         try {
           turn = worker.runtime.startTurn({ handle: worker.record.handle, prompt: this.decoratePrompt(profile, prompt), requestId: request.id, timeoutMs: remaining });
           void turn.result.then(() => this.terminalSignals.add(request.id), () => this.terminalSignals.add(request.id));
@@ -1159,7 +1187,11 @@ export class Coordinator {
     }
     if (worker.record.status === "running" && input.force !== true) throw new StringsError("WORKER_BUSY", "Use force=true to close an active worker.");
     let alreadyClosed = false;
-    if (worker.turn) {
+    if (worker.timeoutCleanup) {
+      const released = await withTimeout(worker.timeoutCleanup, worker.record.profile.cancellationGraceMs);
+      if (released === undefined) throw new StringsError("CLOSE_FAILED", `Worker ${worker.record.name} is still releasing its timed-out turn. Wait before resuming.`, true);
+      alreadyClosed = released && input.discardPersistentState !== true;
+    } else if (worker.turn) {
       const cancelled = await this.cancelWorker(worker, "worker close", input.discardPersistentState === true);
       alreadyClosed = cancelled.escalated;
     }

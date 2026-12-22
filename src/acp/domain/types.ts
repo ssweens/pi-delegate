@@ -116,6 +116,9 @@ export interface RuntimePort {
 
 export interface RequestRecord {
   id: string;
+  /** Current turn deadline (epoch ms) and most recent grant. Absent on older records. */
+  deadlineAt?: number;
+  grantMs?: number;
   workerName: string;
   status: RequestStatus;
   startedAt: string;

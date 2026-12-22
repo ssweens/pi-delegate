@@ -13,7 +13,7 @@ For an ordinary command, use `delegate {"backend":"process","command":"npm run b
 
 The call returns immediately with a process-prefixed runId, PID when spawned, and outputFile. `task` is an optional display title. Preserve command bytes. There is no execution timeout by default. An explicit positive integer `timeoutMs` sets the command deadline. Agent fields such as role, model, context, agent, sessionId, runtime, tui, mode, and firstDeliverableMin fail validation.
 
-Use `delegate_ctl status` or `result` for one nonblocking read. Use `wait` for dependent work, including mixed pi, ACP, and process runIds with any/all. Wait timeout and abort only detach. Use `cancel` to stop the owned command tree. Process runs cannot steer, close, or select models, and those controls fail ACTION_UNSUPPORTED. Do not try to revive a one-shot process.
+Use `delegate_ctl status` or `result` for one nonblocking read. Use `wait` for dependent work, including mixed pi, ACP, and process runIds with any/all. Wait timeout and abort only detach. Use `cancel` to stop the owned command tree. Process runs cannot steer, renew, close, or select models, and those controls fail ACTION_UNSUPPORTED. Do not try to revive a one-shot process.
 
 Read the returned status and exit facts before reporting success. Results distinguish done, error, cancelled, timed_out, and interrupted, and include exitCode, signal, bounded output tail, outputFile, and truncation. Full stdout and stderr share the private output file. Completion wakes the parent once unless a joined wait receives it.
 
@@ -61,12 +61,12 @@ Launching never blocks your turn. Resource preparation also runs after the durab
 So waiting is never your job:
 
 - Other work available → do it. Completion wakes you.
-- Nothing can proceed without the result → `wait`. It blocks without polling and costs no tokens, but it holds your session: only the user's typed messages end it early, and messages from peer sessions (intercom) and other extensions wait until it returns. With nothing else to do, end your turn instead; the completion wakes you.
+- Nothing can proceed without the result → `wait`. It blocks without polling and costs no tokens, but it holds your session: user messages and renewal reminders can end it early. Handle the message, then wait again if necessary. With nothing else to do, end your turn instead; the completion wakes you.
 - Someone asks how it is going, or you need to decide whether to let it continue → one `status` read. It reports the current tool, tool calls so far, elapsed time and remaining budget. The watchdog pushes an alert on an exception. A timed check-in is also fine: one schedule per session with a fixed cron expression (not an interval, which can double-fire), updated rather than recreated, removed when the work ends, and reading live runs from `status` instead of naming run ids.
 
 Never promise to sit idle and report back later, and never tell the user that progress is unavailable.
 
-Size `timeoutMs` to the actual work before launching: the default is 15 minutes, and a build, suite, or training run measured in hours is otherwise aborted mid-flight. A timeout leaves its work in place, unrolled back; read the child's report before continuing.
+Agent grants default to 15 minutes. Set `timeoutMs` to at most 3600000 (one hour) on launch or steer. For longer work, start with one hour and renew only on evidence of progress. A timeout leaves the work in place; read the child's report before continuing.
 
 Before buying more time, read what the time was spent on. A report that says `N provider attempts failed and were retried` means requests died and were retried — a stalled stream, a rate limit, a flaky route — not a model that thinks slowly. Minutes of wall clock with near-zero output tokens is the same signal. Fix or change the offering; granting a broken route a larger budget just buys more failures. Extend the budget when the child is actually working: tool calls advancing, tokens accumulating, turns completing.
 
@@ -98,7 +98,7 @@ Rules that differ from pi:
 - A new Amp thread needs `executionEnvironment` `local` or `orb`. Ask the user if they did not say; never pick one. `mode` sets Amp's agent mode (`low`…`ultra` or a plugin mode); it fails `FIELD_REQUIRES_AMP` on other agents.
 - Opening (`sessionId`) rejects `role`, `model` and `mode`. Your text goes in exactly as written, is never retried, and shows in Amp as an ordinary `## User` message. Only send into a shared thread what the user asked you to send.
 - Each turn has its own request ID and `delivery`. `accepted` means the provider reported the turn complete; anything else is `unknown`. Never report `unknown` as delivered.
-- A `wait` timeout never cancels. `timeoutMs` on `delegate` or `steer` is the turn budget: on a created session it ends the turn as `timeout` and the session must be closed (a later `steer` fails `RUN_UNUSABLE`); on an opened session it only stops your wait.
+- A `wait` timeout never cancels. `timeoutMs` on `delegate` or `steer` is the turn budget: on a created session it ends the turn as `timeout`; on an opened session it only stops your wait. After a created turn times out, inspect `result` and any partial work. Use `steer` on the same run ID with the remaining work and a fresh `timeoutMs`. This resumes the same session if supported and never replays the timed-out prompt. `RUN_NOT_RESUMABLE` means the record is readable but the session cannot resume.
 - Steer needs the current turn to be finished or cancelled. `cancel` stops only a turn this run started; on a shared Amp thread, a turn someone else started is never cancelled; with no turn of this run active, cancel fails `WORKER_NOT_RUNNING`. Cancel stops the turn, not the run.
 - `close` is ACP-only and final. It disposes a created session and only disconnects an opened one; it never archives or deletes a thread. Pass `force: true` only to cancel an active turn first. Close every ACP run you finish with.
 - On an opened Amp run, `status` or `result` with one `runId` observes the native thread by default: one export per call, only messages since this attachment's last read, including messages from every participant. There is no observe flag. Sending a turn is separate and serialized per native T-ID; other attachments may observe while one turn is active.
@@ -198,7 +198,9 @@ Read `delegate_ctl status`: one line per active run (plus runs that settled sinc
 - One writer per tree (`WRITER_CWD_OWNED`): give parallel writers their own `cwd` or worktree up front.
 
 ### Budgets
-Extending is yours to grant, on evidence only: a `moving` verdict, or the child asked with `EXTEND: <min> - <reason>` at the wrap-up notice (status shows `asks +N min: reason`). Use `delegate_ctl steer timeoutMs=<milliseconds from now>`, e.g. 600000 for 10 min; it adds time from now, not a new total. Never extend a `silent`, `looping`, `browsing` or `no-artifact` run: fix direction first. Expect a wrap-up notice 3 minutes before the hard timeout and a salvage summary if it times out; resume with the Resume line it prints. Reply budget text reads `ends HH:MM (N min left)`.
+For Pi, Oven and ACP grants of at least 30 minutes, expect one reminder with about 10 minutes left. Check `status`. If the agent is making progress and needs longer, call `delegate_ctl {"action":"renew","runId":"<id>"}` for one hour from now. For less time, pass `timeoutMs`, for example 1200000 for 20 minutes from now. The new deadline must be later. Repeat only as needed. Renewal sends no message and never restarts a finished child.
+
+Never extend a `silent`, `looping`, `browsing` or `no-artifact` run without fixing direction first. A Pi child gets a wrap-up notice with 15% of its grant or 3 minutes left, whichever is longer, if the grant allows it. If it asks with `EXTEND: <min> - <reason>`, check what remains. Use `steer` with a message and `timeoutMs` if it needs new instructions or has already reported. If it times out, read the salvage summary before resuming.
 
 ### Reporting to the user
 At most 5 lines: what is moving, what is stuck, the single thing you need from them. Ask for a decision as one yes/no question. No tables of everything.
