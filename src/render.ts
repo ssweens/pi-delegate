@@ -762,6 +762,7 @@ export function resultView(
 				? rows.flatMap((r) => [
 					"",
 					theme.fg("text", `  ${r.name}`) + theme.fg("dim", `  ${r.tools.join(" ")}`),
+					...(r.via ? [theme.fg("dim", `  model via ${r.via}`)] : []),
 					...wrapTextWithAnsi(theme.fg("dim", `  ${r.description}`), inner),
 					theme.fg("dim", `  ${r.source}`),
 				])

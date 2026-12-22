@@ -197,3 +197,62 @@ test("delegate settings: limits, mode, model lists and completion delivery (real
 		await api.close();
 	}
 });
+
+test("ui inherits worker models at each layer and accepts optional UI overrides", { timeout: 90_000 }, async (t) => {
+	const api = await provider();
+	const box = sandbox(api.url);
+	const modelPath = join(box.agentDir, "models.json");
+	const modelConfig = JSON.parse(readFileSync(modelPath, "utf8"));
+	const fixtureModel = modelConfig.providers.fixture.models[0];
+	modelConfig.providers.fixture.models.push(...["worker-model", "set-worker-model", "ui-model"].map((id) => ({ ...fixtureModel, id, name: id })));
+	writeFileSync(modelPath, JSON.stringify(modelConfig));
+	mkdirSync(join(box.cwd, ".pi", "agents"), { recursive: true });
+	const h = await harness(box, undefined, { tools: ["delegate", "delegate_ctl", "write"] });
+	const settingsPath = join(box.agentDir, "pi-delegate.json");
+	const catalogAtApproval = ["fixture", "worker-model", "set-worker-model", "ui-model"].map((id) => `fixture/${id}`);
+	const approval = (id: string) => ({ spec: `fixture/${id}:off`, approvedAt: Date.now(), cost: { input: 0, output: 0 }, catalogAtApproval });
+	const save = (defaults: Record<string, unknown>, modelSet = "") => writeFileSync(settingsPath, JSON.stringify({ delegate: { modelSet }, defaults }));
+	const launch = async (task: string, extra: Record<string, unknown> = {}) => {
+		api.script(task, { text: "DONE" });
+		const result = await h.waitLaunch(task, { role: "ui", model: undefined, ...extra });
+		assert.equal(result.details.status, "complete", result.content[0].text);
+		return result;
+	};
+	try {
+		await t.test("base defaults try UI then worker and the roles report names the inheritance", async () => {
+			save({ approved: { worker: approval("worker-model") } });
+			const inherited = await launch("UI base worker");
+			assert.equal(inherited.details.model, "fixture/worker-model");
+			const roles = await h.ctl("roles");
+			assert.match(roles.content[0].text, /ui\s+\[fresh:medium\]\s+default: fixture\/worker-model:off \(via worker\)/);
+
+			save({ approved: { worker: approval("worker-model"), ui: approval("ui-model") } });
+			assert.equal((await launch("UI base override")).details.model, "fixture/ui-model");
+		});
+
+		await t.test("a set tries its UI entry then its worker entry before base defaults", async () => {
+			const base = { worker: approval("worker-model"), ui: approval("ui-model") };
+			save({ approved: base, sets: { design: { worker: approval("set-worker-model") } } });
+			assert.equal((await launch("UI set worker", { set: "design" })).details.model, "fixture/set-worker-model", "the set worker wins even over a base UI approval");
+
+			save({ approved: base, sets: { design: { worker: approval("set-worker-model"), ui: approval("ui-model") } } });
+			assert.equal((await launch("UI set override", { set: "design" })).details.model, "fixture/ui-model");
+		});
+
+		await t.test("an explicit launch model beats every approval", async () => {
+			save({ approved: { worker: approval("worker-model") }, sets: { design: { worker: approval("set-worker-model"), ui: approval("ui-model") } } }, "design");
+			assert.equal((await launch("UI explicit model", { model: "fixture/fixture:off" })).details.model, "fixture/fixture");
+		});
+
+		await t.test("with no approvals, UI uses the worker role file's model list", async () => {
+			writeFileSync(settingsPath, JSON.stringify({}));
+			writeFileSync(join(box.cwd, ".pi", "agents", "worker.md"), "---\nname: worker\ndescription: Fixture worker\ntools: read\ncontext: fresh\nmodel: absent/model, fixture/worker-model:off\n---\n\nYou work.\n");
+			const inherited = await launch("UI worker role list");
+			assert.equal(inherited.details.model, "fixture/worker-model");
+			assert.match(inherited.content[0].text, /model picked: fixture\/worker-model:off \(worker role list; skipped absent\/model: no credentials or not in the catalog\)/);
+		});
+	} finally {
+		await h.runtime.dispose();
+		await api.close();
+	}
+});

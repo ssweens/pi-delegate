@@ -68,6 +68,17 @@ test("a current roles record renders as a table, with the prose behind the expan
 	assert.match(expanded, /~\/roles\/scout\.md/);
 });
 
+test("role model inheritance appears on expand without widening the collapsed table", () => {
+	const row = { name: "ui", mode: "fresh:medium", model: "fixture/worker:off", via: "worker", approved: true, writes: true,
+		tools: ["read", "bash", "edit", "write", "grep", "find", "ls", "todo"], dropped: [], description: "Implements a bounded interface change.", source: "~/roles/ui.md" };
+	const result = { content: [{ type: "text", text: "ui" }], details: { kind: "roles", rows: [row] } };
+	const collapsed = render(result);
+	assert.match(collapsed, /ui\s+fresh:medium\s+fixture\/worker:off\s+writes · 8 tools/);
+	assert.doesNotMatch(collapsed, /via worker/);
+	assert.equal(collapsed, render({ ...result, details: { kind: "roles", rows: [{ ...row, via: undefined }] } }), "via does not change column widths");
+	assert.match(render(result, { expanded: true }), /model via worker/);
+});
+
 test("agent duration reports the current task, not the persistent run lifetime", () => {
 	const row = acpRowView({
 		backend: "acp", id: "acp-1", status: "complete", task: "Current task", cwd: "/repo", startedAt: Date.parse("2026-01-01T00:00:00.000Z"),

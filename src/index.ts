@@ -34,7 +34,7 @@ import { type Join, type JoinOutcome, joinRuns, waitCancelled } from "./wait.ts"
 import { ProcessBackend, type ProcessRunView } from "./process-backend.js";
 import { processText, processLines } from "./render.js";
 import { shutdownAcpCoordinator } from "./acp/instance.js";
-import { DELEGATION_TOOLS, droppedTools, EVERY_TOOL, loadRoles, roleSourcesText, toolAllowlist, WRITE_TOOLS } from "./roles.js";
+import { DELEGATION_TOOLS, droppedTools, EVERY_TOOL, loadRoles, type Role, roleSourcesText, toolAllowlist, WRITE_TOOLS } from "./roles.js";
 import { tuiTemplate } from "./tui-template.js";
 import { installTodo } from "./todo-ext.js";
 import type { DealsDetails } from "./deals.js";
@@ -186,12 +186,13 @@ function resolveModel(spec: string | undefined, ctx: ExtensionContext) {
  * an error naming each reason: a role that lists models never silently falls back to the parent's.
  * No list at all runs on the parent's model.
  */
-function resolveRoleModels(models: readonly string[] | undefined, ctx: ExtensionContext): { model: any; thinking?: string; pick?: string } {
+function resolveRoleModels(models: readonly string[] | undefined, ctx: ExtensionContext, source = "role"): { model: any; thinking?: string; pick?: string } {
 	if (!models?.length) return { model: ctx.model };
 	if (models.length === 1) return resolveModel(models[0], ctx);
 	const picked = pickModel(models, availableModels(ctx), scopedModels(ctx), readDelegateSettings(SETTINGS_PATH).modelPicking);
 	if (!("entry" in picked)) throw new Error(`none of the role's models can be used: ${picked.skipped.join("; ")}`);
-	const pick = picked.skipped.length ? `${picked.entry} (role list; skipped ${picked.skipped.join("; ")})` : `${picked.entry} (first of the role list)`;
+	const list = source === "role" ? "role list" : `${source} role list`;
+	const pick = picked.skipped.length ? `${picked.entry} (${list}; skipped ${picked.skipped.join("; ")})` : `${picked.entry} (first of the ${list})`;
 	return { model: picked.model, thinking: picked.thinking, pick };
 }
 
@@ -286,10 +287,41 @@ function loadModelSets(): { approved: Record<string, ApprovedDefault>; sets: Rec
 
 const activeModelSet = () => readDelegateSettings(SETTINGS_PATH).modelSet;
 
-/** Each role's approved default: the base, with the named set's entries over it. Without a name, the active set's. */
-function loadDefaults(set: string = activeModelSet()): Record<string, ApprovedDefault> {
+/** Roles with an explicit model fallback. Keep this list specific: it is product policy, not frontmatter inheritance. */
+const MODEL_ROLE_CHAIN: Record<string, readonly string[]> = { ui: ["ui", "worker"] };
+const modelRoleChain = (role: string): readonly string[] => MODEL_ROLE_CHAIN[role] ?? [role];
+
+interface RoleDefaultSelection {
+	entry: ApprovedDefault;
+	sourceRole: string;
+	inSet: boolean;
+}
+
+/**
+ * A role's approved default in the launch's or active set. UI is optional at each layer: try `ui` then `worker`
+ * in the set, then `ui` then `worker` in the base defaults. Thus a set's worker choice governs UI unless that set
+ * names UI itself, while a base UI choice still applies when the set names neither.
+ */
+function roleDefault(role: string, set: string = activeModelSet()): RoleDefaultSelection | undefined {
 	const { approved, sets } = loadModelSets();
-	return set && sets[set] ? { ...approved, ...sets[set] } : approved;
+	const overlay = set ? sets[set] ?? {} : {};
+	const chain = modelRoleChain(role);
+	for (const [layer, inSet] of [[overlay, true], [approved, false]] as const) {
+		for (const sourceRole of chain) {
+			const entry = layer[sourceRole];
+			if (entry) return { entry, sourceRole, inSet };
+		}
+	}
+	return undefined;
+}
+
+/** The first role in the chain with a role-file model list. No list anywhere retains the parent-model fallback. */
+function roleModelSource(role: Role, roles: ReadonlyMap<string, Role>): Role {
+	for (const name of modelRoleChain(role.name)) {
+		const candidate = roles.get(name);
+		if (candidate?.models?.length) return candidate;
+	}
+	return role;
 }
 
 interface Rating {
@@ -594,7 +626,7 @@ function defaultsFacts(available: ReturnType<typeof availableModels>, live: Live
 function defaultsReport({ approved, drift, upgrades, notices, sets, activeSet }: ModelsDetails["defaults"]): string {
 	if (!approved.length) return "DEFAULTS: none";
 	let out = `DEFAULTS (approved by user)\n${approved.map((a) => `  ${a.role}: ${a.spec}  approved ${a.ageDays}d ago${a.reason ? ` — ${a.reason}` : ""}`).join("\n")}`;
-	if (sets?.length) out += `\nMODEL SETS: ${sets.join(", ")}; active: ${activeSet || "none"}. A set/role row replaces that role's base default while its set is active or a launch passes set:. Only the user changes the active set.`;
+	if (sets?.length) out += `\nMODEL SETS: ${sets.join(", ")}; active: ${activeSet || "none"}. A set/role row replaces that role's base default while its set is active or a launch passes set:. Only the user changes the active set. UI tries worker in the same layer when it has no entry.`;
 	if (drift.length) out += `\nDRIFT (automatic launch blocked):\n  ${drift.join("\n  ")}`;
 	if (upgrades?.length) out += `\nUPGRADES (never automatic):\n  ${upgrades.join("\n  ")}`;
 	if (notices?.length) out += `\nNOTICES (non-blocking):\n  ${notices.join("\n  ")}`;
@@ -1137,9 +1169,9 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 		const roles = loadRoles(cwd, projectTrusted, AGENT_DIR);
 		const role = roles.get(p.role);
 		if (!role) throw new DelegateError("ROLE_UNKNOWN", `unknown role "${p.role}". available: ${[...roles.keys()].sort().join(", ")}`, "role");
-		// Model: explicit param, else the role's approved default, else the role's model list, else the parent's.
-		// A tui child is another agent's own TUI in oven: its model comes from the role's template (or the call's
-		// model, passed to oven as an override), never from this session's Pi models.
+		// Model: explicit param, else the role's approved default (UI inherits worker), else the first role-file
+		// list in that chain, else the parent's. A tui child is another agent's own TUI in oven: its model comes
+		// from the role's template (or the call's model, passed to oven as an override), never this session's Pi models.
 		const tui = p.tui ?? role.tui;
 		const runtime = tui ? "oven" : p.runtime ?? role.runtime ?? "in-process";
 		if (p.thinking !== undefined) {
@@ -1153,28 +1185,31 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 			const names = Object.keys(loadModelSets().sets);
 			if (!names.includes(p.set)) throw new DelegateError("INPUT_INVALID", `unknown model set "${p.set}". ${names.length ? `defined: ${names.sort().join(", ")}` : "none is defined; delegate_ctl approve with set= creates one after the user agrees"}`, "set");
 		}
-		let approved = !tui && !p.model ? loadDefaults(p.set)[role.name] : undefined;
+		let defaultSelection = !tui && !p.model ? roleDefault(role.name, p.set) : undefined;
 		let live: LiveOR | undefined;
-		if (approved && parseModelSpec(approved.spec).provider === "openrouter") {
+		if (defaultSelection && parseModelSpec(defaultSelection.entry.spec).provider === "openrouter") {
 			const lookup = liveDefaultTerms();
 			if (lookup instanceof Promise) {
 				live = await lookup;
 				if (signal?.aborted) throw new DelegateError("ABORTED", "the delegate call was aborted before the child started; nothing was started");
 				admit();
 				// An approval may have changed while the catalog was loading.
-				approved = loadDefaults(p.set)[role.name];
+				defaultSelection = roleDefault(role.name, p.set);
 			} else live = lookup;
 		}
-		if (approved) {
+		if (defaultSelection) {
+			const approved = defaultSelection.entry;
+			const label = defaultSelection.sourceRole === role.name ? role.name : `${role.name} (via ${defaultSelection.sourceRole})`;
 			const { blockers, available } = reviewDefault(approved, availableModels(ctx), live, Date.now());
 			if (blockers.length) throw new DelegateError("MODEL_REVIEW_REQUIRED",
-				`${role.name}: ${blockers.join("; ")}. Nothing started. Run delegate_ctl models and review the choice with the user. Do not retry with an override without their approval.`, "model");
-			if (!available) throw new DelegateError("MODEL_UNAVAILABLE", `${role.name}: ${approved.spec} unavailable (not in the catalog or no credentials)`, "model");
+				`${label}: ${blockers.join("; ")}. Nothing started. Run delegate_ctl models and review the choice with the user. Do not retry with an override without their approval.`, "model");
+			if (!available) throw new DelegateError("MODEL_UNAVAILABLE", `${label}: ${approved.spec} unavailable (not in the catalog or no credentials)`, "model");
 		}
 		let resolved: { model: any; thinking?: string; pick?: string } = { model: undefined };
 		if (!tui) {
-			const spec = p.model ?? approved?.spec;
-			try { resolved = spec ? resolveModel(spec, ctx) : resolveRoleModels(role.models, ctx); }
+			const spec = p.model ?? defaultSelection?.entry.spec;
+			const source = roleModelSource(role, roles);
+			try { resolved = spec ? resolveModel(spec, ctx) : resolveRoleModels(source.models, ctx, source.name === role.name ? "role" : source.name); }
 			catch (error) { throw new DelegateError("MODEL_UNAVAILABLE", errorMessage(error), "model"); }
 			if (!resolved.model) throw new DelegateError("MODEL_UNAVAILABLE", "no model available for child", "model");
 		}
@@ -1231,7 +1266,7 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 			"Delegate only for context isolation, parallelism, or a model-tier switch — if the brief would be longer than the expected diff, do the work yourself. " +
 			"Start the brief with a short task title on its own line, then objective, ownership, interfaces/constraints, verification, return shape. " +
 			'Fresh children (default unless the role selects fork) get their own system prompt, applicable instruction files and the brief, not your conversation or appended prompt. Explicit context "fork" inherits your conversation, appended prompt and loaded instructions. omitAgentsMd skips startup instruction files only; launch values override role defaults (scout omits), and later reads still discover nested instructions. This option is in-process Pi only; unsupported runtimes reject it. ' +
-			"Runs in the background by default \u2014 the call returns a run id at once and you are woken once, when the child finishes. There are no progress pings by design; waiting is not your work. Do other work, or use delegate_ctl wait with that runId to block without polling when nothing else can proceed, or delegate_ctl status for a single progress read when someone asks. A launch never joins the child; use delegate_ctl wait only when dependent work needs its result. A child re-binds the extensions your session loaded and calls your session's MCP tools, and gets their tools (built-ins, extension tools, mcp__<server>__<tool>, delegate and delegate_ctl), limited to its role's tools list; at the depth limit (" + MAX_DELEGATION_DEPTH + " unless the user changed it) it gets no delegate or delegate_ctl. Model: automatic use of a role's approved default is checked at launch; MODEL_REVIEW_REQUIRED means inspect delegate_ctl models and ask the user before changing or overriding it. The user's active model set, or the set this call names, replaces the role's base default when it names the role. If no default is approved, the role's model list or the parent model applies. Starts beyond the user's limit on running children fail with CONCURRENCY_LIMIT: wait for one to finish. Proposing a model that is not the approved default is a conversation with the user, not a tool step: state the offering, price, rating and tradeoff, get their answer, then call delegate; if they want it kept, delegate_ctl action=approve. Use delegate_ctl to list roles, wait, check status, steer, or cancel. " +
+			"Runs in the background by default \u2014 the call returns a run id at once and you are woken once, when the child finishes. There are no progress pings by design; waiting is not your work. Do other work, or use delegate_ctl wait with that runId to block without polling when nothing else can proceed, or delegate_ctl status for a single progress read when someone asks. A launch never joins the child; use delegate_ctl wait only when dependent work needs its result. A child re-binds the extensions your session loaded and calls your session's MCP tools, and gets their tools (built-ins, extension tools, mcp__<server>__<tool>, delegate and delegate_ctl), limited to its role's tools list; at the depth limit (" + MAX_DELEGATION_DEPTH + " unless the user changed it) it gets no delegate or delegate_ctl. Model: automatic use of a role's approved default is checked at launch; MODEL_REVIEW_REQUIRED means inspect delegate_ctl models and ask the user before changing or overriding it. The user's active model set, or the set this call names, replaces the role's base default when it names the role. UI tries its own entry then worker's in the set, then the same order in base defaults, before role model lists and the parent model. For other roles, if no default is approved, the role's model list or the parent model applies. Starts beyond the user's limit on running children fail with CONCURRENCY_LIMIT: wait for one to finish. Proposing a model that is not the approved default is a conversation with the user, not a tool step: state the offering, price, rating and tradeoff, get their answer, then call delegate; if they want it kept, delegate_ctl action=approve. Use delegate_ctl to list roles, wait, check status, steer, or cancel. " +
 			'backend "acp" runs an external ACP agent session instead (agent required, e.g. "pi", "amp", "codex", "claude"): it creates a session and sends task as its first turn, or with sessionId opens that exact native session (an Amp T-ID, say) without owning it and sends task only when given. ' +
 			"An ACP child never receives your conversation (no context), and an opened session keeps its native role and model. Its report carries the agent's native session ID and each turn's request ID and delivery. Close an ACP run with delegate_ctl close when done. " +
 			'backend "process" runs a shell command without an agent or model: command is required; task is an optional title. Returns immediately with runId, PID when spawned, outputFile. Agent-only fields fail validation. No execution deadline unless timeoutMs is supplied. Status/result read output and exit facts; wait joins without cancelling on timeout/abort; cancel stops the owned tree. Processes survive turns and reload; quit/session replacement stops them. Reopen reads records without replay or PID adoption.',
@@ -1241,7 +1276,7 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 			role: Type.Optional(Type.String({ description: 'pi: role name, required (delegate_ctl action=roles lists them). acp: "read-only" (default) or "writer" for a created session; not allowed with sessionId' })),
 			task: Type.Optional(Type.String({ description: "agent brief; required except acp with sessionId. process: optional human title" })),
 			model: Type.Optional(Type.String({ description: "override. pi: provider/id[:thinking]. acp: the agent's own model ID, created sessions only" })),
-			set: Type.Optional(Type.String({ description: "pi only: take this launch's approved model from this named model set instead of the user's active set (delegate_ctl models lists them). A role the set does not name runs on its base default. Not with model" })),
+			set: Type.Optional(Type.String({ description: "pi only: take this launch's approved model from this named model set instead of the user's active set (delegate_ctl models lists them). A role the set does not name runs on its base default; UI tries worker in the set first. Not with model" })),
 			thinking: Type.Optional(StringEnum(PI_LAUNCH_THINKING_LEVELS, { description: "In-process Pi only: reasoning effort for this launch, without selecting a different model. Omit to keep the default." })),
 			context: Type.Optional(StringEnum(["fork", "fresh"] as const)),
 			work: Type.Optional(Type.Object({
@@ -1506,7 +1541,7 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 			}
 			if (p.action === "roles") {
 				const roles = sortedRoles(ctx);
-				const approved = loadDefaults();
+				const roleMap = new Map(roles.map((r) => [r.name, r] as const));
 				// The tools a child started from here would be offered: this session's, or, in a delegating child,
 				// what its own session was offered.
 				const offered = nesting ? [...(nesting.offered ?? [])] : pi.getAllTools().map((tool) => tool.name);
@@ -1514,11 +1549,20 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 				const rows = roles.map((r) => {
 					const tools = r.tools ?? EVERY_TOOL;
 					const { allows } = toolAllowlist(tools, withheld);
+					const selection = roleDefault(r.name);
+					const modelSource = roleModelSource(r, roleMap);
+					const chain = modelRoleChain(r.name);
+					const model = selection?.entry.spec ?? modelSource.model ?? (chain.length > 1 ? "this session" : "needs approval");
+					const via = selection
+						? selection.sourceRole === r.name ? undefined : selection.sourceRole
+						: modelSource.name !== r.name ? modelSource.name
+							: chain.length > 1 && !modelSource.model ? chain[1] : undefined;
 					return {
 						name: r.name,
 						mode: `${r.context ?? "fresh"}${r.thinking ? `:${r.thinking}` : ""}`,
-						model: approved[r.name]?.spec ?? r.model ?? "needs approval",
-						approved: Boolean(approved[r.name]),
+						model,
+						via,
+						approved: Boolean(selection),
 						writes: WRITE_TOOLS.some(allows),
 						// Its own tools may be read-only, but the children it starts may be writers.
 						delegates: allows("delegate"),
@@ -1530,7 +1574,7 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 					};
 				});
 				const set = activeModelSet();
-				const lines = rows.map((r, i) => `${r.name}  [${r.mode}]  ${approved[roles[i].name] ? "default" : "no default"}: ${r.model}${r.delegates ? (r.writes ? "  [writes; delegates]" : "  [delegates; can write via children]") : ""}  ${r.description}  (${r.source})`);
+				const lines = rows.map((r) => `${r.name}  [${r.mode}]  ${r.approved ? "default" : "no default"}: ${r.model}${r.via ? ` (via ${r.via})` : ""}${r.delegates ? (r.writes ? "  [writes; delegates]" : "  [delegates; can write via children]") : ""}  ${r.description}  (${r.source})`);
 				if (set && lines.length) lines.unshift(`active model set: ${set}`);
 				return { content: [{ type: "text", text: lines.join("\n") || "no roles found" }], details: { kind: "roles", rows } };
 			}
@@ -1671,21 +1715,34 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 	/** The roles page: what a delegate call without model: would run on now, and where each role comes from. */
 	function roleLines(ctx: ExtensionContext): string[] {
 		const roles = sortedRoles(ctx);
-		const approved = loadDefaults();
-		const set = activeModelSet(), inSet = loadModelSets().sets[set] ?? {};
+		const roleMap = new Map(roles.map((r) => [r.name, r] as const));
+		const set = activeModelSet();
 		const lines = roles.flatMap((r) => {
+			const selection = roleDefault(r.name, set);
+			const modelSource = roleModelSource(r, roleMap);
+			const chain = modelRoleChain(r.name);
 			let now: string;
 			try {
-				const resolved: { model: any; pick?: string } = approved[r.name] ? resolveModel(approved[r.name].spec, ctx) : resolveRoleModels(r.models, ctx);
-				now = `${resolved.model ? modelKey(resolved.model) : "no model"}${approved[r.name] ? inSet[r.name] ? ` (approved, model set ${set})` : " (approved default)" : r.models?.length ? resolved.pick ? ` — ${resolved.pick}` : " (role file)" : " (this session's model)"}`;
+				const resolved: { model: any; pick?: string } = selection
+					? resolveModel(selection.entry.spec, ctx)
+					: resolveRoleModels(modelSource.models, ctx, modelSource.name === r.name ? "role" : modelSource.name);
+				const origin = selection
+					? ` (${selection.inSet ? `approved, model set ${set}` : "approved default"}${selection.sourceRole === r.name ? "" : ` via ${selection.sourceRole}`})`
+					: modelSource.models?.length
+						? resolved.pick ? ` — ${resolved.pick}` : ` (${modelSource.name === r.name ? "role file" : `${modelSource.name} role file`})`
+						: chain.length > 1 ? ` (${chain.join(" → ")} → this session's model)` : " (this session's model)";
+				now = `${resolved.model ? modelKey(resolved.model) : "no model"}${origin}`;
 			} catch (error) { now = `unavailable: ${errorMessage(error)}`; }
+			const models = modelSource.models?.length
+				? `${modelSource.models.join(", ")}${modelSource.name === r.name ? "" : ` (via ${modelSource.name})`}`
+				: chain.length > 1 ? `${chain.join(" → ")} → this session's model` : "inherits this session's model";
 			return [`${r.name} — ${r.description}`,
-				`  models: ${r.models?.join(", ") ?? "inherits this session's model"}`,
+				`  models: ${models}`,
 				`  runs on now: ${now}`,
 				`  ${r.context ?? "fresh"} context${r.omitAgentsMd ? " · startup instructions omitted" : ""}${r.thinking ? ` · thinking ${r.thinking}` : ""} · tools: ${r.tools?.join(", ") ?? "every tool"}`,
 				`  ${r.source}`, ""];
 		});
-		return [...lines, `Edit a role's model: line to list models, most preferred first. Roles are read from ${roleSourcesText(AGENT_DIR)}.`];
+		return [...lines, `Edit a role's model: line to list models, most preferred first. UI tries worker at each layer when UI has no entry. Roles are read from ${roleSourcesText(AGENT_DIR)}.`];
 	}
 	async function openSettings(ctx: ExtensionContext) {
 		if (ctx.mode !== "tui") {
@@ -1819,7 +1876,7 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 				const ctx = owner?.binding?.ctx;
 				const roles = ctx ? sortedRoles(ctx) : [];
 				const items = [{ value: "settings", label: "settings", description: "Every pi-delegate setting, below the prompt" },
-					...["none", ...Object.keys(loadModelSets().sets).sort()].map((name) => ({ value: `set ${name}`, label: `set ${name}`, description: name === "none" ? "Model sets off: each role's base approved default" : "Make this model set the active one" })),
+					...["none", ...Object.keys(loadModelSets().sets).sort()].map((name) => ({ value: `set ${name}`, label: `set ${name}`, description: name === "none" ? "Model sets off: base approved defaults; UI falls back to worker" : "Make this model set the active one" })),
 					{ value: "fresh ", label: "fresh", description: "Optional: start without the main conversation" },
 					{ value: "fork ", label: "fork", description: "Optional: inherit the main conversation (default)" },
 					{ value: "process ", label: "process", description: "Run a shell command owned by the main agent" },
@@ -1840,7 +1897,7 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 						if (name && !sets[name]) throw new Error(`unknown model set "${name}". Sets: ${listed}`);
 						await saveDelegateSettings({ modelSet: name }, SETTINGS_PATH);
 						showModelSet();
-						ctx.ui.notify(name ? `model set ${name} is active: ${Object.entries(sets[name]).map(([role, entry]) => `${role} \u2192 ${entry.spec}`).join(", ")}. Other roles keep their base default.` : "model sets off: each role runs on its base approved default", "info");
+						ctx.ui.notify(name ? `model set ${name} is active: ${Object.entries(sets[name]).map(([role, entry]) => `${role} \u2192 ${entry.spec}`).join(", ")}. Other roles keep their base default; UI tries worker in this set first.` : "model sets off: base approved defaults apply; UI falls back to worker", "info");
 						return;
 					}
 					// `root` remains a compatibility alias; every command launch belongs to this main session.

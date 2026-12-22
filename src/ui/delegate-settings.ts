@@ -48,7 +48,7 @@ export function delegateRows(current: () => DelegateSettings, save: (change: Par
 			options: () => (Object.keys(PICKING) as ModelPicking[]).map((value) => ({ value, ...PICKING[value] })),
 			choose: (value) => save({ modelPicking: value as ModelPicking }) },
 		{ id: "modelSet", section: "Delegation", label: "Model set", value: () => current().modelSet || "None", isDefault: () => current().modelSet === d.modelSet,
-			help: "A model set is a named group of approved role models, such as one per provider. The active set's models replace the base approved defaults for the roles it names; other roles keep theirs. A set is created when a model is approved into it. Applies from the next delegate call.",
+			help: "A model set is a named group of approved role models, such as one per provider. The active set's models replace the base approved defaults for the roles it names; other roles keep theirs. UI is optional: it tries worker in the active set before base UI/worker defaults. A set is created when a model is approved into it. Applies from the next delegate call.",
 			options: () => [{ value: "", label: "None", summary: "base approved defaults", help: "Each role runs on its base approved default. This is the default." },
 				...modelSets().map((name) => ({ value: name, label: name, summary: "overlay this set", help: `Roles named in "${name}" run on its approved models. The Roles page shows what each role runs on now.` }))],
 			choose: (value) => save({ modelSet: value }) },

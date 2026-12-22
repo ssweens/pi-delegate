@@ -33,6 +33,7 @@ Ordinary in-process children start fresh with their own role prompt, applicable 
 |---|---|---|---|
 | bounded change, known repo | you | — | none; you smoke-test and show evidence |
 | bounded change, parallelizable across disjoint files | `worker` ×N in the background, distinct `cwd` or worktree | fork | none unless a trigger below fires |
+| interface, design-system, interaction or visual implementation | `ui` | fresh | exercise the changed path; review if behavior stays unobserved |
 | recon in code you have not read | `scout` | fresh | — |
 | complex / risky implementation (debugging with uncertain cause, concurrency, migration, wide blast radius) | `worker` with `model: <strong tier>:high` | fork | `reviewer` after your verification |
 | architecture, public API, security boundary, migration plan | you decide; `reviewer` (fresh) before committing to it | fresh | required |
@@ -211,4 +212,4 @@ Treat the report as a claim. Read the diff (`changed:` in the result), rerun the
 
 `delegate` checks an approved Pi default before launching. If it returns `MODEL_REVIEW_REQUIRED`, nothing started. Read [`delegate-model-setup`](../delegate-model-setup/SKILL.md) and ask the user before overriding the default. A new same-tier upgrade or a material price increase requires review. For catalog growth or approval age alone, keep using the approved model without pausing work, including overnight runs. ACP and process model behavior is unchanged.
 
-The user may keep named model sets, such as one per provider: a set's approvals replace the base defaults for the roles it names while it is active. The user alone switches the active set (`/delegate set <name>`); never ask them to switch it for your convenience. Pass `set: "<name>"` on a launch only when the user asked for that set or the task needs it, for example an oracle from another model family than yours. `set` and `model` together fail. `delegate_ctl models` lists the sets and the active one.
+The user may keep named model sets, such as one per provider: a set's approvals replace the base defaults for the roles it names while it is active. `ui` is optional in a set: it tries `ui` then `worker` there, then the same order in base defaults. The user alone switches the active set (`/delegate set <name>`); never ask them to switch it for your convenience. Pass `set: "<name>"` on a launch only when the user asked for that set or the task needs it, for example an oracle from another model family than yours. `set` and `model` together fail. `delegate_ctl models` lists the sets and the active one.

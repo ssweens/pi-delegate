@@ -38,6 +38,17 @@ test("the bundled oracle is read-only, fresh and names no model of its own", () 
 	assert.equal(oracle.models, undefined, "its model is the user's approval, per model set");
 });
 
+test("the bundled UI role is a fresh writer with worker tools and no model pin", () => {
+	const roles = loadRoles("/nowhere", false, AGENT_DIR);
+	const ui = roles.get("ui")!;
+	assert(ui, "the package ships a ui role");
+	assert.equal(ui.context, "fresh");
+	assert.equal(ui.thinking, "medium");
+	assert.equal(ui.models, undefined, "its model resolution falls back to worker");
+	assert.deepEqual(ui.tools, roles.get("worker")?.tools);
+	assert(ui.tools?.includes("todo"));
+});
+
 test("tildify shortens only a leading home directory", () => {
 	const home = process.env.HOME!;
 	assert.equal(tildify(join(home, "x", "y")), "~/x/y");

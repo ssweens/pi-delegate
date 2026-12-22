@@ -64,7 +64,7 @@ Commands survive turns and `/reload`. Quitting or replacing the parent session s
 
 ## Roles
 
-The package ships four roles: `scout` (recon), `worker` (implementation), `reviewer` (review of a change set against a goal) and `oracle` (a second opinion on a decision, plan or diagnosis; read-only, fresh context, high reasoning). `oracle` names no model: approve a frontier offering for it, in each [model set](#model-sets) where it should differ. With none approved it runs on your current model, which is not an independent opinion.
+The package ships five roles: `scout` (recon), `worker` (implementation), `ui` (interface, design-system, interaction and visual implementation), `reviewer` (review of a change set against a goal) and `oracle` (a second opinion on a decision, plan or diagnosis; read-only, fresh context, high reasoning). The bundled `ui` names no model: it inherits `worker` at each model layer unless UI has its own entry. `oracle` names no model: approve a frontier offering for it, in each [model set](#model-sets) where it should differ. With none approved it runs on your current model, which is not an independent opinion.
 
 A role is a Markdown file with frontmatter. These directories are read in order, and a later file overrides an earlier one with the same `name`: the package's `roles/`, `~/.pi/agent/agents/`, `~/.agents/agents/`, and the project's `.pi/agents/` when the project is trusted. `delegate_ctl roles` lists what is loaded. It shows a role whose tools allow `delegate` but not `edit` or `write` as `delegates; can write via children`, because the children it starts can be writers. A role with no `tools` line shows as `every tool`.
 
@@ -419,7 +419,7 @@ A child runs on the parent's catalog, including providers that extensions regist
 
 ## Model approval
 
-`delegate` resolves a Pi model in this order: explicit `model:` → the role's approval in the launch's or the active [model set](#model-sets) → the role's approved default → the role file's model list (see [Roles](#roles)) → your current model. Before automatically using an approved default, it applies the same checks as `delegate_ctl models`:
+`delegate` resolves a Pi model in this order: explicit `model:` → the role's approval in the launch's or the active [model set](#model-sets) → the role's approved default → the role file's model list (see [Roles](#roles)) → your current model. For `ui`, each layer tries `ui` then `worker`: set approvals first, then base approvals, then role-file lists. An explicit `model:` always wins. Before automatically using an approved default, it applies the same checks as `delegate_ctl models`:
 
 - **New upgrade candidate:** a usable higher version on the same provider, family, tier, and release channel that wasn't in the role's last reviewed catalog. One candidate is enough.
 - **Price increase:** either listed token rate rose by at least 10% (any increase from zero).
@@ -434,16 +434,16 @@ Either change returns `MODEL_REVIEW_REQUIRED`; no child starts, and Pi doesn't s
 
 A model set is a named group of approved role models, for example one per provider:
 
-| | `scout` | `worker` | `reviewer` | `oracle` |
-| --- | --- | --- | --- | --- |
-| base default | approved | approved | approved | |
-| set `anthropic` | approved | approved | | approved |
-| set `codex` | approved | | approved | approved |
+| | `scout` | `worker` | `ui` | `reviewer` | `oracle` |
+| --- | --- | --- | --- | --- | --- |
+| base default | approved | approved | inherits `worker` | approved | |
+| set `anthropic` | approved | approved | optional → `worker` | | approved |
+| set `codex` | approved | | optional → `worker` | approved | approved |
 
 - **Create or extend a set:** `delegate_ctl action=approve role= model= set=<name> message=`, after you agree, as for a base default. A set exists once it holds one approval. Names use letters, digits, `_`, `.` and `-`.
 - **Make a set active:** `/delegate set <name>`, or **Model set** in `/delegate settings`. `/delegate set none` turns sets off, and `/delegate set` lists them. Only you change the active set; the agent has no call for it. It applies from the next `delegate` call, to nested children too.
 - **Use a set for one launch:** `delegate({ role, task, set: "<name>" })`. An unknown name, or `set` together with `model`, fails `INPUT_INVALID`.
-- **A role the set does not name** runs on its base approved default, then the role file's list, then your current model, as without a set. A set is an overlay, not a fence: to keep a role off another provider, approve it in that set.
+- **A role the set does not name** runs on its base approved default, then the role file's list, then your current model, as without a set. **UI is the exception:** it tries `ui` then `worker` in the set, then `ui` then `worker` in the base defaults, then role-file lists in that order. A set's worker entry therefore governs UI unless that set names UI itself. A set is an overlay, not a fence: to keep a role off another provider, approve it in that set.
 - Each set approval has its own rates and reviewed catalog, and gets the same review checks before use. `delegate_ctl models` lists set approvals as `set/role` and names the active set.
 
 To remove a set or one of its entries, edit `defaults.sets` in `~/.pi/agent/pi-delegate.json`. Sets apply to Pi children; ACP agents and hosted TUIs choose their own models.

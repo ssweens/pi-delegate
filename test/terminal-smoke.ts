@@ -164,6 +164,28 @@ async function checkPinboard(mode: string) {
 /** Housekeeping notes the model received in one request, outside the system prompt. */
 const housekeeping = (request: any) => request.messages.filter((message: any) => message.role !== "system" && textOf(message.content).includes("[pi-delegate housekeeping"));
 
+async function checkRoles(mode: string) {
+	// Control-tool output uses Pi's own tool shape: titled line, clipped preview, expandable.
+	api.script("Show the roles", { tool: { name: "delegate_ctl", arguments: { action: "roles" } } }, { text: "ROLES-SEEN" });
+	key("C-u"); await command("Show the roles");
+	await expect(/ROLES-SEEN/);
+	const listed = capture();
+	assert.match(listed, /delegate_ctl roles 5/);
+	// One aligned row per role, no wrapped wall of paths.
+	for (const role of ["oracle", "reviewer", "scout", "ui", "worker"]) assert.match(listed, new RegExp(`\\n\\s+${role} +(fresh|fork)`));
+	assert.match(listed, /scout +fresh:low +needs approval +writes · 7 tools/);
+	assert.match(listed, /ui +fresh:medium +this session +writes · 8 tools/);
+	assert.match(listed, /worker +fresh:medium +needs approval +writes · 8 tools/);
+	// Prose written for the model does not survive a column; no row ends mid-word.
+	assert.doesNotMatch(listed, /Read-only recon of code/);
+	assert.doesNotMatch(listed, /roles\/scout\.md/, "sources belong behind the expand, not in the collapsed row");
+	save(`${mode}-control-collapsed`);
+	key("C-o");
+	await expect(/roles\/scout\.md/);
+	assert.match(capture(), /Recon of code the parent has not seen/, "the full purpose is what the expand is for");
+	save(`${mode}-control-expanded`); key("C-o");
+}
+
 async function checkModelSet(mode: string) {
 	const settingsPath = join(box.agentDir, "pi-delegate.json");
 	const previous = existsSync(settingsPath) ? readFileSync(settingsPath, "utf8") : undefined;
@@ -249,7 +271,8 @@ try {
 		assert.doesNotMatch(capture(), /\[Extension issues\]/);
 		assert.doesNotMatch(capture(), /shortcut conflict/);
 		if (focusedSmoke) {
-			if (focusedSmoke === "model-review") await checkModelReview(mode);
+			if (focusedSmoke === "roles") await checkRoles(mode);
+			else if (focusedSmoke === "model-review") await checkModelReview(mode);
 			else if (focusedSmoke === "active-first") await checkActiveFirst(mode);
 			else if (focusedSmoke === "blocked-warning") await checkBlockedWarning(mode);
 			else if (focusedSmoke === "pinboard") await checkPinboard(mode);
@@ -413,24 +436,7 @@ try {
 		joinGate.resolve(); await expect(/✓ Joined child/);
 		// The Agents frame lists the settled run too; the transcript records its outcome once.
 		assert.equal(capture().split("\n").filter((line) => /✓ Joined child/.test(line) && !line.startsWith("│")).length, 1, "the outcome is recorded once, not reprinted");
-		// Control-tool output uses Pi's own tool shape: titled line, clipped preview, expandable.
-		api.script("Show the roles", { tool: { name: "delegate_ctl", arguments: { action: "roles" } } }, { text: "ROLES-SEEN" });
-		key("C-u"); await command("Show the roles");
-		await expect(/ROLES-SEEN/);
-		const listed = capture();
-		assert.match(listed, /delegate_ctl roles 3/);
-		// One aligned row per role, no wrapped wall of paths.
-		for (const role of ["reviewer", "scout", "worker"]) assert.match(listed, new RegExp(`\\n\\s+${role} +(fresh|fork)`));
-		assert.match(listed, /scout +fresh:low +needs approval +writes · 7 tools/);
-		assert.match(listed, /worker +fork:medium +needs approval +writes · 8 tools/);
-		// Prose written for the model does not survive a column; no row ends mid-word.
-		assert.doesNotMatch(listed, /Read-only recon of code/);
-		assert.doesNotMatch(listed, /roles\/scout\.md/, "sources belong behind the expand, not in the collapsed row");
-		save(`${mode}-control-collapsed`);
-		key("C-o");
-		await expect(/roles\/scout\.md/);
-		assert.match(capture(), /Recon of code the parent has not seen/, "the full purpose is what the expand is for");
-		save(`${mode}-control-expanded`); key("C-o");
+		await checkRoles(mode);
 		await checkModelReview(mode);
 		// A long text report previews its head — what it leads with — not its tail.
 		api.script("Show all runs", { tool: { name: "delegate_ctl", arguments: { action: "status" } } }, { text: "STATUS-SEEN" });
