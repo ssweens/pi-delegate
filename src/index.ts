@@ -607,11 +607,11 @@ function defaultsFacts(available: ReturnType<typeof availableModels>, live: Live
 	const entries = [...byName(base), ...byName(sets).flatMap(([set, roles]) => byName(roles).map(([role, entry]) => [`${set}/${role}`, entry] as [string, ApprovedDefault]))];
 	const active = activeModelSet();
 	for (const [role, entry] of entries) {
-		const { spec, ageDays, reason, available: currentAvailable, cost, blockers, notices: notes, upgrade, added } = reviewDefault(entry, available, live, now);
+		const { spec, ageDays, reason, available: currentAvailable, cost, blockers, mentions, notices: notes, upgrade, added } = reviewDefault(entry, available, live, now, Boolean(active) || role.includes("/"));
 		if (added.length) newModelIds[role] = added;
 		approved.push({ role, spec, ageDays, reason });
 		for (const issue of blockers) drift.push(`${role}: ${issue}`);
-		for (const note of notes) notices.push(`${role}: ${note}`);
+		for (const note of [...mentions, ...notes]) notices.push(`${role}: ${note}`);
 		if (!upgrade) continue;
 		const key = modelKey(upgrade.offering);
 		const rated = ratingStr(ratings, key).trim();
@@ -1094,6 +1094,14 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 
 	// What a start and a steer tell the model, either backend: the completion wakes it; wait joins it.
 	const START_HINT = "Completion will wake you; use delegate_ctl wait with this runId when dependent work needs the result.";
+	/** Each change is mentioned once per session, not on every launch of the role. */
+	const mentioned = new Set<string>();
+	const modelNote = (mentions: readonly string[] = []) => {
+		const fresh = mentions.filter((m) => !mentioned.has(m));
+		if (!fresh.length) return "";
+		for (const m of fresh) mentioned.add(m);
+		return `\nModel note (not blocking; the child runs on the approved model): ${fresh.join("; ")}. ${nesting ? "Include it in your final report." : "Mention it to the user. If they are present, ask whether to review it; in unattended work, put it in the final report and keep going."}`;
+	};
 	/** Warn-only: a long budget with no early deliverable or stop line tends to go silent. */
 	const briefWarning = (timeoutMs: number, task: string | undefined) =>
 		timeoutMs > 30 * 60_000 && !/FIRST DELIVERABLE/.test(task ?? "") && !/STOP WHEN/.test(task ?? "")
@@ -1216,6 +1224,7 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 			if (!names.includes(p.set)) throw new DelegateError("INPUT_INVALID", `unknown model set "${p.set}". ${names.length ? `defined: ${names.sort().join(", ")}` : "none is defined; delegate_ctl approve with set= creates one after the user agrees"}`, "set");
 		}
 		let defaultSelection = !tui && !p.model ? roleDefault(role.name, p.set) : undefined;
+		let modelMentions: string[] = [];
 		let live: LiveOR | undefined;
 		if (defaultSelection && parseModelSpec(defaultSelection.entry.spec).provider === "openrouter") {
 			const lookup = liveDefaultTerms();
@@ -1230,7 +1239,8 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 		if (defaultSelection) {
 			const approved = defaultSelection.entry;
 			const label = defaultSelection.sourceRole === role.name ? role.name : `${role.name} (via ${defaultSelection.sourceRole})`;
-			const { blockers, available } = reviewDefault(approved, availableModels(ctx), live, Date.now());
+			const { blockers, mentions, available } = reviewDefault(approved, availableModels(ctx), live, Date.now(), Boolean(p.set ?? activeModelSet()));
+			modelMentions = mentions.map((m) => `${label}: ${m}`);
 			if (blockers.length) throw new DelegateError("MODEL_REVIEW_REQUIRED",
 				`${label}: ${blockers.join("; ")}. Nothing started. Run delegate_ctl models and review the choice with the user. Do not retry with an override without their approval.`, "model");
 			if (!available) throw new DelegateError("MODEL_UNAVAILABLE", `${label}: ${approved.spec} unavailable (not in the catalog or no credentials)`, "model");
@@ -1272,7 +1282,7 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 		}
 		const hosted = tui ? tuiTemplate(role, tui, systemPrompt) : undefined;
 		return {
-			role: role.name, ...(p.work ? { work: p.work } : {}), task: p.task, cwd, model: tui ? `${tui}:${p.model ?? "template"}` : modelKey(model), thinking, contextWindow: model?.contextWindow, ...(modelPick ? { modelPick } : {}),
+			role: role.name, ...(p.work ? { work: p.work } : {}), task: p.task, cwd, model: tui ? `${tui}:${p.model ?? "template"}` : modelKey(model), thinking, contextWindow: model?.contextWindow, ...(modelPick ? { modelPick } : {}), ...(modelMentions.length ? { modelMentions } : {}),
 			systemPrompt, context, tools, omitAgentsMd, inheritedContextFiles,
 			appendSystemPrompt: parentPrompt?.appendSystemPrompt ? [parentPrompt.appendSystemPrompt] : [],
 			...(withheld ? { withheld } : {}), writer: isWriter && runtime !== "oven", timeoutMs,
@@ -1296,7 +1306,7 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 			"Delegate only for context isolation, parallelism, or a model-tier switch — if the brief would be longer than the expected diff, do the work yourself. " +
 			"Start the brief with a short task title on its own line, then objective, ownership, interfaces/constraints, verification, return shape. " +
 			'Fresh children (default unless the role selects fork) get their own system prompt, applicable instruction files and the brief, not your conversation or appended prompt. Explicit context "fork" inherits your conversation, appended prompt and loaded instructions. omitAgentsMd skips startup instruction files only; launch values override role defaults (scout omits), and later reads still discover nested instructions. This option is in-process Pi only; unsupported runtimes reject it. ' +
-			"Runs in the background by default \u2014 the call returns a run id at once. Completion wakes you. Agent grants of 30 min or more also alert you with about 10 min left; use delegate_ctl renew if progress warrants more time. No routine progress pings; waiting is not your work. Do other work, or use delegate_ctl wait with that runId to block without polling when nothing else can proceed, or delegate_ctl status for a single progress read when someone asks. A launch never joins the child; use delegate_ctl wait only when dependent work needs its result. A child re-binds the extensions your session loaded and calls your session's MCP tools, and gets their tools (built-ins, extension tools, mcp__<server>__<tool>, delegate and delegate_ctl), limited to its role's tools list; at the depth limit (" + MAX_DELEGATION_DEPTH + " unless the user changed it) it gets no delegate or delegate_ctl. Model: automatic use of a role's approved default is checked at launch; MODEL_REVIEW_REQUIRED means inspect delegate_ctl models and ask the user before changing or overriding it. The user's active model set, or the set this call names, replaces the role's base default when it names the role. UI tries its own entry then worker's in the set, then the same order in base defaults, before role model lists and the parent model. For other roles, if no default is approved, the role's model list or the parent model applies. Starts beyond the user's limit on running children fail with CONCURRENCY_LIMIT: wait for one to finish. Proposing a model that is not the approved default is a conversation with the user, not a tool step: state the offering, price, rating and tradeoff, get their answer, then call delegate; if they want it kept, delegate_ctl action=approve. Use delegate_ctl to list roles, wait, check status, steer, or cancel. " +
+			"Runs in the background by default \u2014 the call returns a run id at once. Completion wakes you. Agent grants of 30 min or more also alert you with about 10 min left; use delegate_ctl renew if progress warrants more time. No routine progress pings; waiting is not your work. Do other work, or use delegate_ctl wait with that runId to block without polling when nothing else can proceed, or delegate_ctl status for a single progress read when someone asks. A launch never joins the child; use delegate_ctl wait only when dependent work needs its result. A child re-binds the extensions your session loaded and calls your session's MCP tools, and gets their tools (built-ins, extension tools, mcp__<server>__<tool>, delegate and delegate_ctl), limited to its role's tools list; at the depth limit (" + MAX_DELEGATION_DEPTH + " unless the user changed it) it gets no delegate or delegate_ctl. Model: automatic use of a role's approved default is checked at launch; only a major change blocks it. MODEL_REVIEW_REQUIRED means inspect delegate_ctl models and ask the user before changing or overriding it. A `Model note` in a launch reply is a smaller change: the child is already running, so mention it, ask only if the user is present, and never wait on it. The user's active model set, or the set this call names, replaces the role's base default when it names the role. UI tries its own entry then worker's in the set, then the same order in base defaults, before role model lists and the parent model. For other roles, if no default is approved, the role's model list or the parent model applies. Starts beyond the user's limit on running children fail with CONCURRENCY_LIMIT: wait for one to finish. Proposing a model that is not the approved default is a conversation with the user, not a tool step: state the offering, price, rating and tradeoff, get their answer, then call delegate; if they want it kept, delegate_ctl action=approve. Use delegate_ctl to list roles, wait, check status, steer, or cancel. " +
 			'backend "acp" runs an external ACP agent session instead (agent required, e.g. "pi", "amp", "codex", "claude"): it creates a session and sends task as its first turn, or with sessionId opens that exact native session (an Amp T-ID, say) without owning it and sends task only when given. ' +
 			"An ACP child never receives your conversation (no context), and an opened session keeps its native role and model. Its report carries the agent's native session ID and each turn's request ID and delivery. Close an ACP run with delegate_ctl close when done. " +
 			'backend "process" runs a shell command without an agent or model: command is required; task is an optional title. Returns immediately with runId, PID when spawned, outputFile. Agent-only fields fail validation. No execution deadline unless timeoutMs is supplied. Status/result read output and exit facts; wait joins without cancelling on timeout/abort; cancel stops the owned tree. Processes survive turns and reload; quit/session replacement stops them. Reopen reads records without replay or PID adoption.',
@@ -1363,7 +1373,7 @@ function installDelegate(pi: ExtensionAPI, nesting?: Run) {
 				const v = await piBackend.start(start.value, signal, { ctx, onUpdate });
 				const run = runs.get(v.id)!;
 				const due = firstDeliverableAt(run);
-				return { content: [{ type: "text", text: `${run.id} running (${run.runtime === "oven" ? "oven slice" : run.context}, ${run.model}), ${budgetText(runHealth(run))}${due !== undefined ? `, first deliverable due ${clock(due)}` : ""}. ${START_HINT}${briefWarning(run.timeoutMs, run.task)}` }], details: recordedView(run) };
+				return { content: [{ type: "text", text: `${run.id} running (${run.runtime === "oven" ? "oven slice" : run.context}, ${run.model}), ${budgetText(runHealth(run))}${due !== undefined ? `, first deliverable due ${clock(due)}` : ""}. ${START_HINT}${briefWarning(run.timeoutMs, run.task)}${modelNote(run.modelMentions)}` }], details: recordedView(run) };
 			} catch (error) { return failed(error); }
 		},
 	};

@@ -10,19 +10,38 @@ import { harness, provider, sandbox } from "./fixture.ts";
 const now = Date.parse("2026-11-21T00:00:00Z");
 const catalog = (...rows: any[]) => ({ byId: new Map(rows.map((row) => [row.id, row])) });
 
-test("a new same-provider/family/tier version blocks; keeping the current default acknowledges the reviewed candidates", () => {
+test("a new minor version is mentioned, a major one blocks unless a set is selected; keeping the current default acknowledges the reviewed candidates", () => {
 	const current = { provider: "fixture", id: "agent-1.9-mini", cost: { input: 1, output: 2 } };
 	const candidates = [current, ...["agent-1.10-mini", "agent-9.0", "agent-9.0-mini-preview", "agent-9.0-mini:free", "agent-1.8-mini"].map(id => ({ ...current, id })),
 		{ ...current, provider: "other", id: "agent-9.0-mini" }];
 	const approval = { spec: "fixture/agent-1.9-mini:off", approvedAt: now - 40 * 86400_000, cost: { input: 1, output: 2 } };
 	const reviewed = reviewDefault(approval, candidates.toReversed(), undefined, now);
-	assert.match(reviewed.blockers[0], /new upgrade candidate: fixture\/agent-1\.10-mini/);
+	assert.deepEqual(reviewed.blockers, []);
+	assert.match(reviewed.mentions[0], /new upgrade candidate: fixture\/agent-1\.10-mini/);
 	assert.match(reviewed.notices[0], /40d old/);
 	assert.equal(reviewed.upgrade?.offering.id, "agent-1.10-mini");
 	const keep = { ...approval, catalogAtApproval: reviewCatalog(candidates) };
 	assert.deepEqual(reviewDefault(keep, candidates, undefined, now).blockers, []);
-	assert.match(reviewDefault(keep, [...candidates, { ...current, id: "agent-2.0-mini" }], undefined, now).blockers[0], /agent-2\.0-mini/);
+	assert.deepEqual(reviewDefault(keep, candidates, undefined, now).mentions, []);
+	const withMajor = [...candidates, { ...current, id: "agent-2.0-mini" }];
+	assert.match(reviewDefault(keep, withMajor, undefined, now).blockers[0], /agent-2\.0-mini/);
+	const inSet = reviewDefault(keep, withMajor, undefined, now, true);
+	assert.deepEqual(inSet.blockers, []);
+	assert.match(inSet.mentions[0], /agent-2\.0-mini/);
 	assert.equal(reviewDefault(approval, candidates.filter(m => m.id !== "agent-1.10-mini"), undefined, now).upgrade, undefined);
+});
+
+test("a price rise above 10% blocks even in a set; one of 10% or less is mentioned; free to paid always blocks", () => {
+	const at = (input: number) => [{ provider: "fixture", id: "agent-1", cost: { input, output: 10 } }];
+	const review = (from: number, to: number, set: boolean) => reviewDefault({ spec: "fixture/agent-1", approvedAt: now, cost: { input: from, output: 10 }, costSource: "registry" }, at(to), undefined, now, set);
+	for (const set of [false, true]) {
+		assert.match(review(2, 2.21, set).blockers[0]!, /price increased/);
+		for (const to of [2.01, 2.2]) {
+			assert.deepEqual(review(2, to, set).blockers, []);
+			assert.match(review(2, to, set).mentions[0]!, /price increased/);
+		}
+		assert.match(review(0, 0.01, set).blockers[0]!, /price increased/, "any rise from free");
+	}
 });
 
 test("five new usable IDs are advisory before, at, and after a week; duplicate routes, classifiers, and batch models do not count", () => {
@@ -52,7 +71,8 @@ test("OpenRouter price verification ignores window transitions, rejects material
 	const verify = (live: ReturnType<typeof catalog> & { error?: string }) => reviewDefault(approval, [model], live, now);
 	assert.deepEqual(verify(rates("0.000001", "0.000002")).blockers, []);
 	assert.deepEqual(verify(rates("0.000001", "0.00000219")).blockers, []);
-	assert.match(verify(rates("0.000001", "0.0000022")).blockers[0], /price increased/);
+	assert.match(verify(rates("0.000001", "0.0000022")).mentions[0]!, /price increased/);
+	assert.match(verify(rates("0.000001", "0.000003")).blockers[0]!, /price increased/);
 	assert.deepEqual(verify(rates("0.000001", "0.000002", "2026-11-20")).blockers, [], "retirement does not trigger model review");
 	assert.deepEqual(verify(catalog()).blockers, [], "an absent live listing is not catalog growth or a price rise");
 	const failed = verify({ ...rates("0.000002", "0.000003"), error: "offline" });
@@ -60,7 +80,7 @@ test("OpenRouter price verification ignores window transitions, rejects material
 	assert.match(failed.notices[0], /unverified/);
 });
 
-test("Pi launches approved defaults and named sets despite catalog growth; upgrades and price increases still block", { timeout: 30_000 }, async (t) => {
+test("Pi launches approved defaults and named sets despite catalog growth and minor upgrades; major price increases still block", { timeout: 30_000 }, async (t) => {
 	const api = await provider(), box = sandbox(api.url);
 	const modelFile = join(box.agentDir, "models.json"), settings = join(box.agentDir, "pi-delegate.json");
 	const config = JSON.parse(readFileSync(modelFile, "utf8"));
@@ -70,7 +90,7 @@ test("Pi launches approved defaults and named sets despite catalog growth; upgra
 	const growthIds = ["catalog-a", "catalog-b", "catalog-c", "catalog-d", "catalog-e"];
 	config.providers.fixture.models.push(...growthIds.map(id => ({ ...model, id, name: id })));
 	writeFileSync(modelFile, JSON.stringify(config));
-	const details = { spec: `openrouter/${oldId}:off`, cost: { input: 0, output: 0 }, approvedAt: Date.now() - 8 * 86400_000 };
+	const details = { spec: `openrouter/${oldId}:off`, cost: { input: 0.5, output: 3 }, approvedAt: Date.now() - 8 * 86400_000 };
 	// Old approvals share a baseline until they are reapproved. It must survive another role's approval.
 	const approved = { scout: details, reviewer: { ...details, spec: "fixture/fixture:off" } };
 	const payload = { data: [oldId, nextId, "fixture/agent-2.0-mini"].map((id, i) => ({ id, pricing: { prompt: i ? "0.000002" : "0.000001", completion: "0.000003" },
@@ -83,16 +103,23 @@ test("Pi launches approved defaults and named sets despite catalog growth; upgra
 		delete process.env.PI_OFFLINE; // The fixture still routes model work to loopback; the public catalog is intercepted.
 		const added = new Set([`openrouter/${nextId}`, ...growthIds.map(id => `fixture/${id}`)]);
 		const catalogAtApproval = reviewCatalog(availableModels(h.ctx())).filter(key => !added.has(key));
-		const sets = { night: { scout: { ...approved.reviewer, catalogAtApproval } } };
+		const sets = { night: { scout: { ...approved.reviewer, catalogAtApproval }, reviewer: { ...details, cost: { input: 1, output: 3 }, catalogAtApproval } } };
 		writeFileSync(settings, JSON.stringify({ defaults: { approved, catalogAtApproval, sets } }));
 		const refused = await h.launch("Do not start on changed terms", { model: undefined });
-		assert.match(refused.content[0].text, /MODEL_REVIEW_REQUIRED.*new upgrade candidate.*price increased.*Nothing started/);
+		assert.match(refused.content[0].text, /MODEL_REVIEW_REQUIRED.*price increased.*Nothing started/);
 		assert.equal(h.state().runs.size, 0);
 		for (const choice of [{ role: "reviewer" }, { role: "scout", set: "night" }]) {
 			api.script("Continue overnight", { text: "DONE" });
 			const result = await h.waitLaunch("Continue overnight", { ...choice, model: undefined });
 			assert.equal(result.details.status, "complete", result.content[0].text);
 			assert.equal(result.details.model, "fixture/fixture");
+		}
+		// A minor upgrade: the child starts, and the reply says so once.
+		for (const noted of [true, false]) {
+			api.script("Minor upgrade", { text: "DONE" });
+			const started = await h.launch("Minor upgrade", { role: "reviewer", set: "night", model: undefined });
+			assert.equal(/Model note \(not blocking.*new upgrade candidate: openrouter\/fixture\/agent-1\.10-mini.*If they are present/.test(started.content[0].text), noted, started.content[0].text);
+			assert.equal((await h.ctl("wait", started.details.id)).details.model, `openrouter/${oldId}`);
 		}
 		assert.doesNotMatch(refused.content[0].text, /new models/);
 		assert.equal(fetch.mock.calls.filter(c => String(c.arguments[0]).endsWith("/api/v1/models")).length, 1, "launch checked the catalog without a prior models call");

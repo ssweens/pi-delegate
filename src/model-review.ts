@@ -74,7 +74,7 @@ function newestUpgrade(ref: ReturnType<typeof parseModelSpec>, available: readon
 		const order = best ? compareVersion(next, best.version) : 1;
 		if (!best || order > 0 || (order === 0 && offering.id < best.offering.id)) best = { offering, version: next };
 	}
-	return best ? { offering: best.offering, cost: modelTerms(best.offering, live).cost } : undefined;
+	return best ? { offering: best.offering, cost: modelTerms(best.offering, live).cost, major: best.version.major > version.major } : undefined;
 }
 
 function newModelIds(available: readonly Offering[], known: ReadonlySet<string>): string[] {
@@ -85,19 +85,25 @@ function newModelIds(available: readonly Offering[], known: ReadonlySet<string>)
 	return [...added].sort();
 }
 
-const material = (before: number, after: number) => after > before && (before === 0 || (after - before) / before >= 0.1 - 1e-10);
+/** A rise of more than 10%, or any rise from free, stops a launch. */
+const major = (before: number, after: number) => after > before && (before === 0 || (after - before) / before > 0.1 + 1e-10);
 
-/** The same rules gate launch and explain what needs review. Missing live data is not drift. */
-export function reviewDefault(approval: ApprovedDefault, available: readonly Offering[], live: CatalogReview | undefined, now: number) {
+/**
+ * The same rules gate launch and explain what needs review. Missing live data is not drift.
+ * `blockers` stop an automatic launch: a price rise above 10%, or a new major version when no model set is selected.
+ * `mentions` are smaller changes worth telling the user about; the launch goes ahead on the approved model.
+ */
+export function reviewDefault(approval: ApprovedDefault, available: readonly Offering[], live: CatalogReview | undefined, now: number, setSelected = false) {
 	const parsed = parseModelSpec(approval.spec);
 	const offering = available.find(m => matchesSpec(m, parsed));
 	const ref = offering ? { ...parsed, provider: offering.provider } : parsed;
 	const key = ref.provider ? modelKey({ provider: ref.provider, id: ref.id }) : ref.id;
-	const blockers: string[] = [], notices: string[] = [];
+	const blockers: string[] = [], mentions: string[] = [], notices: string[] = [];
 	const age = ageDays(approval.approvedAt, now);
 	const known = new Set(approval.catalogAtApproval);
 	const upgrade = newestUpgrade(ref, available, known, live, now);
-	if (upgrade) blockers.push(`new upgrade candidate: ${modelKey(upgrade.offering)} for ${key}`);
+	// Selecting a set is the user's choice of models: a newer version never overrules it.
+	if (upgrade) (upgrade.major && !setSelected ? blockers : mentions).push(`new upgrade candidate: ${modelKey(upgrade.offering)} for ${key}`);
 	const added = approval.catalogAtApproval ? newModelIds(available, known) : [];
 	if (added.length >= CATALOG_NOTICE_THRESHOLD) {
 		const shown = added.slice(0, 8).join(", ");
@@ -112,9 +118,10 @@ export function reviewDefault(approval: ApprovedDefault, available: readonly Off
 	const cost = terms.cost, previous = approval.cost;
 	if (cost && validCost(previous) && (approval.costSource !== "openrouter" || terms.costSource === "openrouter")) {
 		const change = `${ratesText(previous)} → ${ratesText(cost)}`;
-		if (material(previous.input, cost.input) || material(previous.output, cost.output)) blockers.push(`${key} token price increased: ${change}`);
+		if (major(previous.input, cost.input) || major(previous.output, cost.output)) blockers.push(`${key} token price increased: ${change}`);
+		else if (cost.input > previous.input || cost.output > previous.output) mentions.push(`${key} token price increased: ${change}`);
 		else if (cost.input !== previous.input || cost.output !== previous.output) notices.push(`${key} token price changed: ${change}`);
 	} else if (cost && !validCost(previous)) notices.push("no approved token price to compare");
 	if (age > 30) notices.push(`approval is ${age}d old; review when convenient`);
-	return { spec: approval.spec, ageDays: age, reason: approval.reason, available: Boolean(offering), blockers, notices, cost, upgrade, added };
+	return { spec: approval.spec, ageDays: age, reason: approval.reason, available: Boolean(offering), blockers, mentions, notices, cost, upgrade, added };
 }

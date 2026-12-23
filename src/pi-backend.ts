@@ -181,6 +181,8 @@ export interface Run {
 	pendingModelSwitch?: { message: string; replacement: Replacement };
 	/** Which entry of the role's model list the run got, and why earlier entries were skipped. */
 	modelPick?: string;
+	/** Smaller changes to its approved model since the last review, told to the parent in the launch reply. */
+	modelMentions?: string[];
 	/** Started by /delegate: its owner manages it through safe follow-up notices. */
 	userStarted?: true;
 	/** Every tool name the child's current session was offered, allowed or not; droppedTools is read from it. */
@@ -1722,6 +1724,8 @@ export interface PiRunSpec {
 	thinking: string;
 	contextWindow?: number;
 	modelPick?: string;
+	/** Smaller changes to its approved model since the last review, told to the parent in the launch reply. */
+	modelMentions?: string[];
 	omitAgentsMd?: boolean;
 	inheritedContextFiles?: { path: string; content: string }[];
 	appendSystemPrompt?: string[];

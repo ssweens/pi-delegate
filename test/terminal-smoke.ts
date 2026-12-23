@@ -46,10 +46,10 @@ async function checkModelReview(mode: string) {
 		api.script("Review delegate defaults", { tool: { name: "delegate_ctl", arguments: { action: "models" } } }, { text: "MODEL-REVIEW-SEEN" });
 		key("C-u"); await command("Review delegate defaults");
 		await expect(/MODEL-REVIEW-SEEN/);
-		assert.match(capture(), /1 blocking issue · 1 upgrade option · 1 notice/);
+		assert.match(capture(), /1 upgrade option · 2 notices/);
 		save(`${mode}-model-review`);
 		key("C-o"); await expect(/newer same-family\/tier candidate/);
-		assert.match(capture(), /blocked\s+scout: new upgrade candidate: fixture\/agent-1.3-mini/);
+		assert.match(capture(), /scout: new upgrade candidate: fixture\/agent-1.3-mini/);
 		assert.match(capture(), /upgrades\s+scout: fixture\/agent-1.3-mini/);
 		assert.match(capture(), /notices\s+reviewer: fixture\/retired unavailable/);
 		save(`${mode}-model-review-expanded`); key("C-o");

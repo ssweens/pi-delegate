@@ -423,10 +423,15 @@ A child runs on the parent's catalog, including providers that extensions regist
 
 `delegate` resolves a Pi model in this order: explicit `model:` → the role's approval in the launch's or the active [model set](#model-sets) → the role's approved default → the role file's model list (see [Roles](#roles)) → your current model. For `ui`, each layer tries `ui` then `worker`: set approvals first, then base approvals, then role-file lists. An explicit `model:` always wins. Before automatically using an approved default, it applies the same checks as `delegate_ctl models`:
 
-- **New upgrade candidate:** a usable higher version on the same provider, family, tier, and release channel that wasn't in the role's last reviewed catalog. One candidate is enough.
-- **Price increase:** either listed token rate rose by at least 10% (any increase from zero).
+| Change since the role's last review | No set selected | Set selected (active, or `set:` on the launch) |
+| --- | --- | --- |
+| New major version: same provider, family, tier, and release channel | blocks | mentioned |
+| New minor version | mentioned | mentioned |
+| Either token rate up more than 10% | blocks | blocks |
+| Either token rate up 10% or less | mentioned | mentioned |
+| Free to paid, at any price | blocks | blocks |
 
-Either change returns `MODEL_REVIEW_REQUIRED`; no child starts, and Pi doesn't switch models. Retirement dates, approval age, unavailable live data, and smaller price changes don't trigger review. A default missing from the usable registry still returns `MODEL_UNAVAILABLE` if no review is due.
+A blocking change returns `MODEL_REVIEW_REQUIRED`; no child starts. A mentioned change doesn't stop anything: the child starts on the approved model, and the launch reply carries a `Model note` once per session. The agent tells you and, if you're there, asks whether to review it. In unattended work it goes in the final report. Pi never switches models by itself. The set column also covers a role that the selected set doesn't name. Retirement dates, approval age, unavailable live data, and price drops don't trigger review. A default missing from the usable registry still returns `MODEL_UNAVAILABLE` if no review is due.
 
 **Catalog growth is advisory.** When at least five distinct usable model IDs appear since a role's last review, `delegate_ctl models` lists them under notices. Additional provider routes for an existing ID don't count. Catalog growth alone never interrupts a launch, even if the approval passes the one-week mark during unattended work.
 
@@ -446,7 +451,7 @@ A model set is a named group of approved role models, for example one per provid
 - **Make a set active:** `/delegate set <name>`, or **Model set** in `/delegate settings`. `/delegate set none` turns sets off, and `/delegate set` lists them. Only you change the active set; the agent has no call for it. It applies from the next `delegate` call, to nested children too.
 - **Use a set for one launch:** `delegate({ role, task, set: "<name>" })`. An unknown name, or `set` together with `model`, fails `INPUT_INVALID`.
 - **A role the set does not name** runs on its base approved default, then the role file's list, then your current model, as without a set. **UI is the exception:** it tries `ui` then `worker` in the set, then `ui` then `worker` in the base defaults, then role-file lists in that order. A set's worker entry therefore governs UI unless that set names UI itself. A set is an overlay, not a fence: to keep a role off another provider, approve it in that set.
-- Each set approval has its own rates and reviewed catalog, and gets the same review checks before use. `delegate_ctl models` lists set approvals as `set/role` and names the active set.
+- Each set approval has its own rates and reviewed catalog, and gets the review checks for a selected set before use. `delegate_ctl models` lists set approvals as `set/role` and names the active set.
 
 To remove a set or one of its entries, edit `defaults.sets` in `~/.pi/agent/pi-delegate.json`. Sets apply to Pi children; ACP agents and hosted TUIs choose their own models.
 
