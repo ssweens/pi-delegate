@@ -57,10 +57,20 @@ const isEditor = (c: Component | null): c is EditorLike =>
  * since the person's last prompt stay listed (dimmed) so their reports are one keypress away. ← at the
  * start of the editor's draft enters the list; ↑↓ select, → or Enter opens a child, ← or Esc returns.
  */
+export interface ExternalNav {
+	has(): boolean;
+	active(): boolean;
+	enter(): void;
+	handleInput(data: string): "stay" | "back" | "release";
+	release(): void;
+	legend(): string | undefined;
+}
+
 export class AgentsPanel implements Component, Focusable {
 	focused = false;
 	/** The active model set (`delegate.modelSet`), named in the header while one is on; "" when none. */
 	modelSet = "";
+	externalNav?: ExternalNav;
 	private selectedId?: string;
 	private settledBefore = 0;
 	private offset = 0;
@@ -78,7 +88,7 @@ export class AgentsPanel implements Component, Focusable {
 			if (isKeyRelease(data)) return { consume: true };
 			if (tui.hasOverlay()) return;
 			if (!this.focused) {
-				if (navKeys(data) !== "left" || this.opening || !this.rows().length) return;
+				if (navKeys(data) !== "left" || this.opening || (!this.rows().length && !this.externalNav?.has())) return;
 				// Only from the very start of the draft, with no completion menu open: anywhere else ← moves the cursor.
 				const editor = (tui as TUI & { getFocusedComponent(): Component | null }).getFocusedComponent();
 				if (!isEditor(editor) || editor.isShowingAutocomplete?.()) return;
@@ -101,15 +111,16 @@ export class AgentsPanel implements Component, Focusable {
 	/** Settled runs that ended before this time are no longer listed: the person has moved on. */
 	hideSettledBefore(time: number) {
 		this.settledBefore = time;
-		if (this.focused && !this.rows().length) this.release();
+		if (this.focused && !this.rows().length && !this.externalNav?.has()) this.release();
 	}
 
 	focus() {
 		if (this.opening || this.tui.hasOverlay()) return;
 		if (this.focused) { this.release(); return; }
 		const rows = this.rows();
-		if (!rows.length) return;
-		if (!rows.some(r => r.id === this.selectedId)) this.selectedId = rows[0].id;
+		if (!rows.length && !this.externalNav?.has()) return;
+		if (!rows.length) this.externalNav?.enter();
+		else if (!rows.some(r => r.id === this.selectedId)) this.selectedId = rows[0].id;
 		// Both Pi renderers expose this public TuiBase method; the TUI interface omits it.
 		this.previousFocus = (this.tui as TUI & { getFocusedComponent(): Component | null }).getFocusedComponent();
 		this.tui.setFocus(this.focusTarget ?? this);
@@ -118,6 +129,7 @@ export class AgentsPanel implements Component, Focusable {
 
 	private release() {
 		this.focused = false;
+		this.externalNav?.release();
 		this.tui.setFocus(this.previousFocus);
 		this.tui.requestRender();
 	}
@@ -127,15 +139,12 @@ export class AgentsPanel implements Component, Focusable {
 		const active = rows.some(v => v.backend === "process" ? v.status === "running" : !v.settled);
 		if (active && !this.timer) this.timer = setInterval(() => this.tui.requestRender(), TICK_MS);
 		if (!active && this.timer) { clearInterval(this.timer); this.timer = undefined; }
-		if (!rows.length && this.focused && !this.opening) this.release();
+		if (!rows.length && !this.externalNav?.has() && this.focused && !this.opening) this.release();
 		this.tui.requestRender();
 	}
 
 	handleInput(data: string) {
 		const rows = this.rows();
-		let index = Math.max(0, rows.findIndex((r) => r.id === this.selectedId));
-		const nav = navKeys(data);
-		if (nav === "cancel" || nav === "left" || matchesKey(data, "ctrl+j")) { this.release(); return; }
 		// Typing is for the editor: a printable key leaves the list and lands in the draft, never lost here.
 		if (!this.opening && data.length > 0 && !/[\x00-\x1f\x7f]/.test(data)) {
 			const editor = this.previousFocus;
@@ -143,8 +152,28 @@ export class AgentsPanel implements Component, Focusable {
 			editor?.handleInput?.(data);
 			return;
 		}
+		if (this.externalNav?.active()) {
+			const next = this.externalNav.handleInput(data);
+			if (next === "release") { this.release(); return; }
+			if (next === "back") {
+				if (rows.length) this.selectedId = rows.at(-1)!.id;
+				else { this.release(); return; }
+			}
+			this.tui.requestRender();
+			return;
+		}
+		let index = Math.max(0, rows.findIndex((r) => r.id === this.selectedId));
+		const nav = navKeys(data);
+		if (nav === "cancel" || nav === "left" || matchesKey(data, "ctrl+j")) { this.release(); return; }
 		const step = stepFor(nav, LIST_ROWS);
-		if (step !== undefined) index = moveIndex(index, step, rows.length);
+		if (step !== undefined) {
+			if (step > 0 && index === rows.length - 1 && this.externalNav?.has()) {
+				this.externalNav.enter();
+				this.tui.requestRender();
+				return;
+			}
+			index = moveIndex(index, step, rows.length);
+		}
 		else if ((nav === "confirm" || nav === "right") && rows[index] && !this.opening) {
 			this.selectedId = rows[index].id;
 			this.opening = true;
@@ -174,7 +203,7 @@ export class AgentsPanel implements Component, Focusable {
 		const now = Date.now();
 		const activeBody: string[] = [], finishedBody: string[] = [];
 		const renderRow = (v: RunView) => {
-			const selected = this.focused && v.id === this.selectedId;
+			const selected = this.focused && !this.externalNav?.active() && v.id === this.selectedId;
 			// Indent by depth even when the parent has already moved to the finished group.
 			const level = Math.max(0, Math.min(4, (v.depth ?? 1) - 1));
 			const branch = level ? this.theme.fg("dim", `${indent(level - 1)}└ `) : "";
@@ -216,7 +245,7 @@ export class AgentsPanel implements Component, Focusable {
 		const offset = Math.max(0, index - LIST_ROWS + 1);
 		const activeBody: string[] = [], finishedBody: string[] = [];
 		if (!compact) for (const v of rows.slice(offset, offset + LIST_ROWS)) {
-			(v.status === "running" ? activeBody : finishedBody).push(`${this.focused && v.id === this.selectedId ? this.theme.fg("accent", "›") : " "} ${processLine(v, this.theme, Math.max(1, width - 6))}`);
+			(v.status === "running" ? activeBody : finishedBody).push(`${this.focused && !this.externalNav?.active() && v.id === this.selectedId ? this.theme.fg("accent", "›") : " "} ${processLine(v, this.theme, Math.max(1, width - 6))}`);
 		}
 		return { header, active, activeBody, finishedBody };
 	}

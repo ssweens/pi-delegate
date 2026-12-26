@@ -224,7 +224,8 @@ test("a title too long for its row is shown in full above the body", () => {
 	const long = { ...DEPLOY, title: `Which ${"very ".repeat(30)}long question?` };
 	activity.setPins([long] as any);
 	activity.activityInput("2");
-	const lines = activity.renderOverview(theme, 80).slice(2);
+	const raw = activity.renderOverview(theme, 80);
+	const lines = raw.slice(raw.indexOf("") + 1);
 	assert.match(lines[2]!, /^› \? Which very .*…\s+47m$/);
 	assert.match(lines.slice(lines.indexOf(RULE(76)) + 1).join(" "), /^Which (very ){30}long question\? Everything from tonight/);
 });

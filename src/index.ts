@@ -714,6 +714,7 @@ function childLoader(run: Run, settingsManager: SettingsManager, reopen: boolean
 }
 export default function (pi: ExtensionAPI) {
 	const activity = activityFor(pi);
+	activity.bindEvents(pi);
 	const work = installDelegate(pi), anchor = installMom(pi);
 	installRecap(pi, activity, { work, anchor });
 	installSpur(pi, activity);

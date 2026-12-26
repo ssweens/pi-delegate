@@ -239,3 +239,127 @@ test("full-size Activity has a tab per section and Schedules controls jobs throu
 	assert.match(owner.renderOverview(styler, 80).join("\n"), /Agents/);
 	owner.dispose();
 });
+
+test("external Swarm section renders max 3 rows expanded, 1-line compact, interim view on left arrow, and tab 9", () => {
+	let factory: any;
+	let inputListener: ((data: string) => unknown) | undefined;
+	let focused: any;
+	const events = new Map<string, Set<(data: unknown) => void>>();
+	const pi = {
+		events: {
+			on: (name: string, fn: (data: unknown) => void) => {
+				let set = events.get(name);
+				if (!set) events.set(name, (set = new Set()));
+				set.add(fn);
+				return () => set!.delete(fn);
+			},
+			emit: (name: string, data: unknown) => {
+				for (const fn of events.get(name) ?? []) fn(data);
+			},
+		},
+	} as any;
+	const editor = { getCursor: () => ({ line: 0, col: 0 }), getText: () => "", handleInput: () => {} };
+	focused = editor;
+	const theme = { fg: (_c: string, s: string) => s, bold: (s: string) => s, bg: (_c: string, s: string) => s, strikethrough: (s: string) => s } as any;
+	const tui = {
+		terminal: { columns: 90, rows: 30 },
+		requestRender: () => {},
+		getClearOnShrink: () => false,
+		setClearOnShrink: () => {},
+		hasOverlay: () => false,
+		getFocusedComponent: () => focused,
+		setFocus: (target: any) => {
+			if (focused && "focused" in focused) focused.focused = false;
+			focused = target;
+			if (target && "focused" in target) target.focused = true;
+		},
+		addInputListener: (fn: (data: string) => unknown) => { inputListener = fn; return () => { inputListener = undefined; }; },
+	} as any;
+	const context = { mode: "tui", ui: { setWidget: (key: string, value: unknown) => { if (key === "pi-delegate.activity" && typeof value === "function") factory = value; } } } as any;
+	const live = { all: () => [], processes: () => [], activity: () => ({ messages: [], activeTools: new Map() }), subscribe: () => () => {}, steer: async () => {}, cancel: async () => {} } as any;
+
+	let readyCount = 0;
+	let closedCount = 0;
+	let ackCount = 0;
+	let openCount = 0;
+	pi.events.on("pi-delegate:activity.ready.v1", () => { readyCount++; });
+	pi.events.on("pi-delegate:activity.closed.v1", () => { closedCount++; });
+
+	const owner = new ActivityCoordinator();
+	owner.bindEvents(pi);
+	owner.install(context, live, async () => {});
+	assert.equal(readyCount, 1);
+
+	const widget = factory(tui, theme);
+	pi.events.emit("pi-delegate:activity.section.v1", {
+		id: "pi-swarm",
+		title: "Swarm",
+		subtitle: "esports audit",
+		summary: "4 working, 1 failed · #23",
+		hint: "alt+s board",
+		maxRows: 3,
+		items: [
+			{ id: "w1", state: "failed", label: "lexer", tag: "blind", status: "failed · quota", age: "1m", detail: ["model: m1", "last #10: boom"] },
+			{ id: "w2", state: "running", label: "parser", status: "working", age: "30s", detail: ["model: m2"] },
+			{ id: "w3", state: "running", label: "tests", tag: "blind", status: "working", age: "20s", detail: ["model: m3"] },
+			{ id: "w4", state: "waiting", label: "docs", status: "waiting (#12)", age: "2m", detail: ["model: m4"] },
+			{ id: "w5", state: "waiting", label: "monitor", status: "waiting", age: "5m", detail: ["model: m5"] },
+		],
+		open: () => { openCount++; },
+		ack: () => { ackCount++; },
+	});
+	assert.equal(ackCount, 1);
+
+	// Expanded live widget shows heading + 3 rows + overflow hint, within width.
+	const expanded = widget.render(90);
+	const expandedText = expanded.join("\n");
+	assert.ok(expanded.every((line: string) => visibleWidth(line) <= 90));
+	assert.match(expandedText, /Swarm · esports audit · 4 working, 1 failed · #23 · alt\+s board/);
+	assert.match(expandedText, /lexer/);
+	assert.match(expandedText, /parser/);
+	assert.match(expandedText, /tests/);
+	assert.doesNotMatch(expandedText, /docs/);
+	assert.match(expandedText, /… 2 more \(← Swarm\)/);
+
+	// Compact preview shows one-line Swarm summary.
+	owner.setCompact(true);
+	const compact = widget.render(90);
+	assert.equal(compact.filter((line: string) => line.startsWith("│")).length, 1);
+	assert.match(compact.join("\n"), /Swarm · 4 working, 1 failed · #23/);
+
+	// Left arrow from empty editor focuses Swarm header; first left arrow from Swarm header opens interim Swarm view (even while compact!).
+	assert.deepEqual(inputListener!("\x1b[D"), { consume: true });
+	assert.equal(focused, widget);
+	assert.match(widget.render(90).join("\n"), /› Swarm/);
+
+	assert.deepEqual(inputListener!("\x1b[D"), { consume: true });
+	const detail0 = widget.render(90).join("\n");
+	assert.match(detail0, /docs/);
+	assert.match(detail0, /monitor/);
+	assert.match(detail0, /model: m1/);
+	assert.match(detail0, /last #10: boom/);
+
+	// Down moves selection and updates detail; Enter calls open; Left exits back to header; Esc returns to editor.
+	inputListener!("\x1b[B");
+	assert.match(widget.render(90).join("\n"), /model: m2/);
+	inputListener!("\r");
+	assert.equal(openCount, 1);
+	inputListener!("\x1b[D");
+	assert.match(widget.render(90).join("\n"), /› Swarm/);
+	inputListener!("\x1b");
+	assert.equal(focused, editor);
+
+	// Overview tab 9 shows Swarm view.
+	assert.match(owner.renderOverview(theme, 90).join("\n"), /9 Swarm/);
+	assert.equal(owner.activityInput("9"), true);
+	const tab9 = owner.renderOverview(theme, 90).join("\n");
+	assert.match(tab9, /lexer/);
+	assert.match(tab9, /monitor/);
+	assert.equal(owner.activityInput("\r"), true);
+	assert.equal(openCount, 2);
+
+	pi.events.emit("pi-delegate:activity.section.v1", { id: "pi-swarm", clear: true });
+	assert.deepEqual(widget.render(90), []);
+	owner.dispose();
+	assert.equal(closedCount, 1);
+});
